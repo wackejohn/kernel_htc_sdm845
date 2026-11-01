@@ -85,6 +85,16 @@ config TYPEC_MUX_TUSB1046
 	  changes, as well as muxing DisplayPort and sideband signals to a
 	  common Type-C connector.
 
+config TYPEC_MUX_TUSB544
+	tristate "TI TUSB544 Type-C Re-driver switch driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Driver for the Texas Instruments TUSB544 crosspoint switch.
+	  Supports flipping USB-C SuperSpeed lanes to adapt to orientation
+	  changes, as well as muxing DisplayPort and sideband signals to a
+	  common Type-C connector.
+
 config TYPEC_MUX_WCD939X_USBSS
 	tristate "Qualcomm WCD939x USBSS Analog Audio Switch driver"
 	depends on I2C

@@ -1202,6 +1202,28 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 		goto rpm_put;
 	}
 
+	/*
+	 * Map continuous splash framebuffer before activating translation so
+	 * bootloader scanout does not trigger SMMU translation faults during handover.
+	 */
+	if (dev && dev_name(dev) && (strstr(dev_name(dev), "display") || strstr(dev_name(dev), "mdss"))) {
+		struct device_node *splash_node;
+		struct resource res;
+
+		splash_node = of_find_node_by_name(NULL, "splash");
+		if (!splash_node)
+			splash_node = of_find_node_by_name(NULL, "cont_splash_region");
+		if (splash_node) {
+			if (of_address_to_resource(splash_node, 0, &res) == 0) {
+				int map_ret = iommu_map(domain, res.start, res.start,
+							resource_size(&res), IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+				dev_info(dev, "arm-smmu: identity-mapped splash [%pa - %pa] size 0x%zx (ret=%d)\n",
+					 &res.start, &res.end, (size_t)resource_size(&res), map_ret);
+			}
+			of_node_put(splash_node);
+		}
+	}
+
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
 				      smmu_domain->cfg.cbndx, fwspec);

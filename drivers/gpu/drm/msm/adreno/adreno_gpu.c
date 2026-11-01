@@ -83,8 +83,14 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	if (signed_fwname) {
 		fwname = signed_fwname;
 		ret = request_firmware_direct(&fw, fwname, gpu->dev->dev);
-		if (ret)
-			fw = ERR_PTR(ret);
+		if (ret) {
+			/* Fall back to generic zap shader if board-specific path not found */
+			ret = request_firmware_direct(&fw, "qcom/sdm845/a630_zap.mbn", gpu->dev->dev);
+			if (!ret)
+				fwname = "qcom/sdm845/a630_zap.mbn";
+			else
+				fw = ERR_PTR(ret);
+		}
 	} else if (fwname) {
 		/* Request the MDT file from the default location: */
 		fw = adreno_request_fw(to_adreno_gpu(gpu), fwname);

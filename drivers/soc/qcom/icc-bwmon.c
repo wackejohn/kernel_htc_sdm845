@@ -731,10 +731,22 @@ static int bwmon_init_regmap(struct platform_device *pdev,
 		return ret;
 
 	if (bwmon->data->global_regmap_cfg) {
-		/* Map the global base, if separate */
-		base = devm_platform_ioremap_resource(pdev, 1);
-		if (IS_ERR(base))
-			return dev_err_probe(dev, PTR_ERR(base),
+		struct resource *res;
+
+		/*
+		 * Map the global base, if separate.
+		 * Use devm_ioremap because downstream device tree defines overlapping
+		 * memory resources (<0x1436400 0x300> and <0x1436300 0x200>) which would
+		 * fail devm_platform_ioremap_resource with -EBUSY.
+		 */
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		if (!res)
+			return dev_err_probe(dev, -EINVAL,
+					     "failed to get bwmon global resource\n");
+
+		base = devm_ioremap(dev, res->start, resource_size(res));
+		if (!base)
+			return dev_err_probe(dev, -ENOMEM,
 					     "failed to map bwmon global registers\n");
 
 		map = devm_regmap_init_mmio(dev, base, bwmon->data->global_regmap_cfg);
@@ -856,9 +868,24 @@ static const struct icc_bwmon_data sc7280_llcc_bwmon_data = {
 	.regmap_cfg = &sdm845_llcc_bwmon_regmap_cfg,
 };
 
+static const struct icc_bwmon_data sdm845_cpu_bwmon_split_data = {
+	.sample_ms = 4,
+	.count_unit_kb = 64,
+	.zone1_thres_count = 16,
+	.zone3_thres_count = 1,
+	.quirks = BWMON_HAS_GLOBAL_IRQ,
+	.regmap_fields = msm8998_bwmon_reg_fields,
+	.regmap_cfg = &msm8998_bwmon_regmap_cfg,
+	.global_regmap_fields = msm8998_bwmon_global_reg_fields,
+	.global_regmap_cfg = &msm8998_bwmon_global_regmap_cfg,
+};
+
 static const struct of_device_id bwmon_of_match[] = {
 	/* BWMONv4, separate monitor and global register spaces */
 	{ .compatible = "qcom,msm8998-bwmon", .data = &msm8998_bwmon_data },
+	/* BWMONv4, separate monitor and global register spaces (SDM845 split layout) */
+	{ .compatible = "qcom,sdm845-cpu-bwmon-split", .data = &sdm845_cpu_bwmon_split_data },
+	{ .compatible = "qcom,bimc-bwmon4", .data = &sdm845_cpu_bwmon_split_data },
 	/* BWMONv4, unified register space */
 	{ .compatible = "qcom,sdm845-bwmon", .data = &sdm845_cpu_bwmon_data },
 	/* BWMONv5 */

@@ -12,6 +12,12 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#define PON_POFF_REASON1		0x0c
+#define PON_WARM_RESET_REASON1		0x0a
+#define PON_PMIC_WD_RESET_S2_CTL2	0x57
+#define S2_RESET_EN_BIT			BIT(7)
+#define PON_PMIC_WD_RESET_PET		0x58
+#define WATCHDOG_PET_BIT		BIT(0)
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
@@ -66,6 +72,21 @@ static int qcom_pon_probe(struct platform_device *pdev)
 				     &pon->baseaddr);
 	if (error)
 		return error;
+
+	{
+		unsigned int s2_ctl2 = 0, poff1 = 0, warm1 = 0;
+
+		regmap_read(pon->regmap, pon->baseaddr + PON_POFF_REASON1, &poff1);
+		regmap_read(pon->regmap, pon->baseaddr + PON_WARM_RESET_REASON1, &warm1);
+		regmap_read(pon->regmap, pon->baseaddr + PON_PMIC_WD_RESET_S2_CTL2, &s2_ctl2);
+		dev_info(pon->dev, "PON: poff1=0x%02x, warm1=0x%02x, s2_ctl2=0x%02x\n",
+			 poff1, warm1, s2_ctl2);
+		if (s2_ctl2 & S2_RESET_EN_BIT) {
+			dev_warn(pon->dev, "PON PMIC Watchdog enabled! Petting and disabling...\n");
+			regmap_write(pon->regmap, pon->baseaddr + PON_PMIC_WD_RESET_PET, WATCHDOG_PET_BIT);
+			regmap_update_bits(pon->regmap, pon->baseaddr + PON_PMIC_WD_RESET_S2_CTL2, S2_RESET_EN_BIT, 0);
+		}
+	}
 
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 

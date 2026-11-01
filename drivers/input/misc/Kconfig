@@ -901,6 +901,20 @@ config INPUT_IDEAPAD_SLIDEBAR
 	  To compile this driver as a module, choose M here: the
 	  module will be called ideapad_slidebar.
 
+config INPUT_SNT8100
+	tristate "Sentons SNT8100 Edge Sensor support"
+	depends on SPI
+	help
+	  Say Y here to enable support for Sentons SNT8100 edge sensors
+	  found on HTC U12+ devices.
+
+config INPUT_HTC_NANOHUB_EDGE
+	tristate "HTC U12+ Nanohub Edge Sense support"
+	depends on SPI
+	help
+	  Say Y here to enable support for HTC Edge Sense pressure sensor
+	  via STM32L4 Nanohub sensor hub on HTC U12+ (sdm845-htc-ime).
+
 config INPUT_SOC_BUTTON_ARRAY
 	tristate "Windows-compatible SoC Button Array"
 	depends on KEYBOARD_GPIO && ACPI

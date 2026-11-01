@@ -114,6 +114,8 @@ static bool lp855x_is_valid_rom_area(struct lp855x *lp, u8 addr)
 	case LP8556:
 		start = LP8556_EPROM_START;
 		end = LP8556_EPROM_END;
+		if (addr == 0x16)
+			return true;
 		break;
 	case LP8555:
 		start = LP8555_EPROM_START;

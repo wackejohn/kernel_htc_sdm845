@@ -1222,6 +1222,15 @@ config DRM_PANEL_SONY_TD4353_JDI
 	  TD4353 JDI command mode panel as found on some Sony Xperia
 	  XZ2 and XZ2 Compact smartphones.
 
+config DRM_PANEL_JDI_TD4353_DUAL
+	tristate "JDI TD4353 WQHD+ Dual-DSI panel"
+	depends on GPIOLIB && OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the JDI TD4353
+	  1440x2880 Dual-DSI command mode panel as found on HTC U12+.
+
 config DRM_PANEL_SONY_TULIP_TRULY_NT35521
 	tristate "Sony Tulip Truly NT35521 panel"
 	depends on GPIOLIB && OF
