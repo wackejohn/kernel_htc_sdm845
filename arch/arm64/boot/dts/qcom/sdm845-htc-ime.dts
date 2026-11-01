@@ -47,7 +47,7 @@
 		ranges;
 
 		stdout-path = "serial0:115200n8";
-		bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a84000 clk_ignore_unused pd_ignore_unused androidboot.hardware=qcom androidboot.boot_devices=soc@0/1d84000.ufshc,soc/1d84000.ufshc,1d84000.ufshc,any androidboot.slot_suffix=_b androidboot.selinux=permissive androidboot.usbcontroller=a600000.usb firmware_class.path=/vendor/firmware loop.max_part=7 printk.devkmsg=on loglevel=5";
+		bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a84000 clk_ignore_unused pd_ignore_unused androidboot.hardware=qcom androidboot.boot_devices=soc@0/1d84000.ufshc,soc/1d84000.ufshc androidboot.force_normal_boot=1 androidboot.slot_suffix=_b androidboot.selinux=permissive androidboot.usbcontroller=a600000.usb firmware_class.path=/vendor/firmware loop.max_part=7 printk.devkmsg=on loglevel=5";
 	};
 
 	firmware {
