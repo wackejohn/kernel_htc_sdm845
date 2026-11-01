@@ -59,15 +59,58 @@ CONFIG_USB_CONFIGFS=y
 CONFIG_USB_CONFIGFS_F_FS=y
 CONFIG_USB_CONFIGFS_UEVENT=y
 
-# Wi-Fi & Bluetooth (ath10k open-source)
-CONFIG_ATH10K=m
-CONFIG_ATH10K_CE=y
-CONFIG_ATH10K_SNOC=m
-CONFIG_ATH10K_LEDS=y
-CONFIG_BT_QCOMSMD=m
+# NOTE: build_ime.sh does not apply this fragment. The authoritative config is
+# arch/arm64/configs/htc_ime_defconfig (make ARCH=arm64 LLVM=1 htc_ime_defconfig);
+# this file only documents the board-specific choices.
+#
+# Everything below is built in rather than modular: the device boots a FIT
+# image whose kernel and the modules in vendor.img would otherwise have to be
+# kept in lockstep by hand. Built-in drivers that need firmware are fine as
+# long as firmware_class.path=/vendor/firmware is on the cmdline and the
+# remote processors are started from userspace once /vendor is mounted
+# (rmtfs -s for the modem; MSS therefore has no qcom,auto-boot in the DT).
 
-# Modem
-CONFIG_QCOM_Q6V5_MSS=m
+# Remote processors and IPC (QRTR name service and the PD mapper both live in
+# the kernel now; no userspace qrtr-ns or pd-mapper is needed)
+CONFIG_QRTR=y
+CONFIG_QRTR_SMD=y
+CONFIG_QCOM_PD_MAPPER=y
+CONFIG_RPMSG_QCOM_GLINK_SMEM=y
+CONFIG_QCOM_SYSMON=y
+CONFIG_QCOM_Q6V5_COMMON=y
+CONFIG_QCOM_Q6V5_MSS=y
+CONFIG_QCOM_Q6V5_PAS=y
+
+# Wi-Fi (WCN3990 via ath10k_snoc) & Bluetooth (WCN3990 via hci_uart/qca;
+# BT_QCOMSMD is for WCN36xx and does not apply here)
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_RFKILL=y
+CONFIG_ATH10K=y
+CONFIG_ATH10K_CE=y
+CONFIG_ATH10K_SNOC=y
+CONFIG_ATH10K_LEDS=y
+CONFIG_BT=y
+CONFIG_BT_HCIUART=y
+CONFIG_BT_HCIUART_QCA=y
+
+# Audio (WCD9340 over SLIMbus, Q6 DSP on the ADSP)
+CONFIG_SLIMBUS=y
+CONFIG_SLIM_QCOM_NGD_CTRL=y
+CONFIG_SOUNDWIRE=y
+CONFIG_SOUNDWIRE_QCOM=y
+CONFIG_MFD_WCD934X=y
+CONFIG_SND_SOC_QCOM=y
+CONFIG_SND_SOC_WCD934X=y
+CONFIG_SND_SOC_QDSP6=y
+CONFIG_SND_SOC_SDM845=y
+
+# PMI8998 charger needs the RRADC for its usbin_i/usbin_v IIO channels
+CONFIG_QCOM_SPMI_RRADC=y
+CONFIG_QCOM_SPMI_ADC_TM5=y
+
+# zram
+CONFIG_ZRAM=y
 
 # Compiler Warnings & Frame Size
 CONFIG_FRAME_WARN=4096
