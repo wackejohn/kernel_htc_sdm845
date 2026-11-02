@@ -949,7 +949,18 @@
 };
 
 &ipa {
-	status = "okay";
+	/*
+	 * Disabled for now: with this node enabled the SoC hard-resets about
+	 * 0.1 s after vold starts in the "on fs" stage, with no kernel message
+	 * even at loglevel=8 and nothing left in pstore. It happens whether the
+	 * driver is built in (probe fails, no firmware yet) or a module that
+	 * has not even been loaded, so it is the enabled node itself; the same
+	 * image with this node disabled boots to the launcher. Suspect the
+	 * apps_smmu stream mapping for SIDs 0x720/0x722, which the device gets
+	 * as soon as it is created. Without IPA the modem crashes about every
+	 * 40 s.
+	 */
+	status = "disabled";
 	firmware-name = "qcom/sdm845/HTC/imedugl/ipa_fws.mdt";
 };
 
