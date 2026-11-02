@@ -503,6 +503,21 @@
 	gpio-reserved-ranges = < 0 4>, /* SPI (Intel MNH Pixel Visual Core) */
 	<81 4>; /* SPI (most likely Fingerprint Cards FPC1075) */
 
+	qup_uart9_sleep: qup-uart9-sleep-state {
+		/* Keep both lines idling high so neither end sees garbage. */
+		tx-pins {
+			pins = "gpio4";
+			function = "gpio";
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio5";
+			function = "gpio";
+			bias-pull-up;
+		};
+	};
+
 	ts_default: ts-default-state {
 		int-pins {
 			pins = "gpio125";
@@ -592,6 +607,17 @@
 };
 
 &uart9 {
+	/*
+	 * Let a keypress on the serial console wake the phone: the RX line
+	 * (GPIO 5, routed through the PDC) is a wakeup IRQ, and is muxed to
+	 * GPIO while the SE is off so TLMM sees the start bit.
+	 */
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 354 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 5 IRQ_TYPE_EDGE_FALLING>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&qup_uart9_sleep>;
+
 	status = "okay";
 };
 

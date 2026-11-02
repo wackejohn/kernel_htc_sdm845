@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/panic_notifier.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
@@ -29,6 +30,7 @@
 #include <linux/serial.h>
 #include <linux/serial_core.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/tty.h>
 #include <linux/tty_flip.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
@@ -107,6 +109,12 @@
 #define BYTES_PER_FIFO_WORD		4U
 
 #define DMA_RX_BUF_SIZE		2048
+
+/*
+ * How long a console with a wakeup IRQ keeps the system out of suspend after
+ * it woke it up or received a character, so that a shell on it stays usable.
+ */
+#define CONSOLE_WAKE_HOLD_MS	30000
 
 static DEFINE_IDA(port_ida);
 
@@ -499,8 +507,11 @@ static void handle_rx_console(struct uart_port *uport, u32 bytes, bool drop)
 				tty_insert_flip_char(tport, buf[c], TTY_NORMAL);
 		}
 	}
-	if (!drop)
+	if (!drop) {
 		tty_flip_buffer_push(tport);
+		if (port->wakeup_irq > 0)
+			pm_wakeup_event(uport->dev, CONSOLE_WAKE_HOLD_MS);
+	}
 }
 #else
 static void handle_rx_console(struct uart_port *uport, u32 bytes, bool drop)
@@ -1970,8 +1981,7 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 	uport->irq = irq;
 	uport->has_sysrq = IS_ENABLED(CONFIG_SERIAL_QCOM_GENI_CONSOLE);
 
-	if (!data->console)
-		port->wakeup_irq = platform_get_irq_optional(pdev, 1);
+	port->wakeup_irq = platform_get_irq_optional(pdev, 1);
 
 	if (of_property_read_bool(pdev->dev.of_node, "rx-tx-swap"))
 		port->rx_tx_swap = true;
@@ -2004,6 +2014,16 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 			device_init_wakeup(&pdev->dev, false);
 			ida_free(&port_ida, uport->line);
 			goto error;
+		}
+
+		/*
+		 * Requesting the wake IRQ muxed RX to GPIO. The console is
+		 * never powered down before use, which is what would normally
+		 * restore the default state, so cycle through sleep now.
+		 */
+		if (data->console) {
+			pinctrl_pm_select_sleep_state(&pdev->dev);
+			pinctrl_pm_select_default_state(&pdev->dev);
 		}
 	}
 
@@ -2132,6 +2152,14 @@ static int qcom_geni_serial_resume(struct device *dev)
 	if (uart_console(uport)) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
 		geni_icc_set_bw(&port->se);
+
+		/*
+		 * The character that woke us up is lost, as the SE was off.
+		 * Stay awake long enough for the next ones to arrive.
+		 */
+		if (port->wakeup_irq > 0 &&
+		    pm_wakeup_irq() == port->wakeup_irq)
+			pm_wakeup_event(dev, CONSOLE_WAKE_HOLD_MS);
 	}
 	return ret;
 }
