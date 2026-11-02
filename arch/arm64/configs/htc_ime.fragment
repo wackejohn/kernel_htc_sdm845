@@ -106,10 +106,15 @@ CONFIG_SND_SOC_QDSP6=y
 CONFIG_SND_SOC_SDM845=y
 
 # IPA (modem data path). Every mainline SDM845 phone DT enables it alongside
-# the modem; without it the modem crashed ~40 s after each boot. Built in: the
-# probe at boot fails to find ipa_fws.mdt (no /vendor yet) and
-# init.htc.remoteproc.sh re-binds the driver before rmtfs boots the modem.
-CONFIG_QCOM_IPA=y
+# the modem; without it the modem crashed ~40 s after each boot.
+#
+# The one exception to "everything built in": with qcom,gsi-loader = "self"
+# the driver loads ipa_fws.mdt synchronously in probe and does not retry. Built
+# in, that probe runs before /vendor is mounted and fails, and ~6 s later the
+# SoC hard-resets (no panic; reproduced on slot A, gone with &ipa disabled).
+# So it is a module, shipped in vendor.img and modprobe'd from post-fs, before
+# rmtfs boots the modem. ipa.ko must be refreshed whenever the kernel changes.
+CONFIG_QCOM_IPA=m
 
 # PMI8998 charger needs the RRADC for its usbin_i/usbin_v IIO channels
 CONFIG_QCOM_SPMI_RRADC=y
