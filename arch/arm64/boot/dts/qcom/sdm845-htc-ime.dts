@@ -794,7 +794,11 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_default &ts_swi_pwr_default>;
 
-		syna,startup-delay-ms = <200>;
+		/*
+		 * No startup delay: the supplies are dummies, so it would only
+		 * add 200 ms to every resume. The reset pulse at probe still
+		 * waits reset-delay-ms.
+		 */
 		syna,reset-delay-ms = <200>;
 
 		touchscreen-size-x = <1440>;

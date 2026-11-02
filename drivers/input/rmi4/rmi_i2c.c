@@ -321,9 +321,6 @@ static int rmi_i2c_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
 
-	if (rmi_i2c->reset_gpio)
-		gpiod_set_value_cansleep(rmi_i2c->reset_gpio, 1);
-
 	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
 			       rmi_i2c->supplies);
 
@@ -342,11 +339,6 @@ static int rmi_i2c_resume(struct device *dev)
 		return ret;
 
 	msleep(rmi_i2c->startup_delay);
-
-	if (rmi_i2c->reset_gpio) {
-		gpiod_set_value_cansleep(rmi_i2c->reset_gpio, 0);
-		msleep(rmi_i2c->reset_delay_ms);
-	}
 
 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
 	if (ret)

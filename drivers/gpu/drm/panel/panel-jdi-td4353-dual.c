@@ -162,9 +162,9 @@ static int jdi_td4353_dual_unprepare(struct drm_panel *panel)
 	jdi_td4353_dual_off(ctx);
 
 	/*
-	 * The touch controller lives in the same TDDI chip and shares this
-	 * reset line. Holding it in reset while the screen is off makes the
-	 * rmi4 I2C transfers fail, and its suspend error aborts every system
+	 * The touch controller lives in the same TDDI chip, and holding the
+	 * panel reset also takes the touch side down: its rmi4 I2C transfers
+	 * fail, and its suspend error aborts every system
 	 * suspend. Sleep-in is enough here; prepare() pulses reset anyway.
 	 */
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
