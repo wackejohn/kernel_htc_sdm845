@@ -165,14 +165,12 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&gpio_keys_default>;
 
-		key-power {
-			label = "Power";
-			gpios = <&tlmm 40 GPIO_ACTIVE_LOW>;
-			linux,code = <KEY_POWER>;
-			wakeup-source;
-			debounce-interval = <0>;
-		};
-
+		/*
+		 * The power button is also wired to GPIO 40, but the PMIC PON
+		 * pwrkey already reports it. Listing it here as well made every
+		 * press send KEY_POWER twice, which turned the screen off and
+		 * straight back on (or on and straight back off).
+		 */
 		key-vol-down {
 			label = "Volume Down";
 			gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
@@ -531,7 +529,7 @@
 	};
 
 	gpio_keys_default: gpio-keys-default-state {
-		pins = "gpio40", "gpio77", "gpio80";
+		pins = "gpio77", "gpio80";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
