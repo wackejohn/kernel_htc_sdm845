@@ -172,12 +172,21 @@ static int jdi_td4353_dual_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * Command mode: only the active pixels go over DSI, and msm derives the DSI
+ * bit clock from .clock. With the real porches (76/4/76) that is 862 Mb/s per
+ * lane and a frame takes almost the whole 16.7 ms to send, so most frames
+ * missed the next TE and the display ran at ~30 fps. Downstream asks for a
+ * 13.4 ms transfer (qcom,mdss-mdp-transfer-time-us = <13400>); the padded
+ * horizontal blanking below gets the same ~1073 Mb/s per lane while the
+ * refresh rate stays at exactly 60 Hz (1986 * 3002 * 60).
+ */
 static const struct drm_display_mode htc_u12_mode = {
-	.clock = 287472,
+	.clock = 357719,
 	.hdisplay = 1440,
-	.hsync_start = 1440 + 76,
-	.hsync_end = 1440 + 76 + 4,
-	.htotal = 1440 + 76 + 4 + 76,
+	.hsync_start = 1440 + 271,
+	.hsync_end = 1440 + 271 + 4,
+	.htotal = 1440 + 271 + 4 + 271,
 	.vdisplay = 2880,
 	.vsync_start = 2880 + 60,
 	.vsync_end = 2880 + 60 + 2,
