@@ -105,6 +105,12 @@ CONFIG_SND_SOC_WCD934X=y
 CONFIG_SND_SOC_QDSP6=y
 CONFIG_SND_SOC_SDM845=y
 
+# IPA (modem data path). Every mainline SDM845 phone DT enables it alongside
+# the modem; without it the modem crashed ~40 s after each boot. Built in: the
+# probe at boot fails to find ipa_fws.mdt (no /vendor yet) and
+# init.htc.remoteproc.sh re-binds the driver before rmtfs boots the modem.
+CONFIG_QCOM_IPA=y
+
 # PMI8998 charger needs the RRADC for its usbin_i/usbin_v IIO channels
 CONFIG_QCOM_SPMI_RRADC=y
 CONFIG_QCOM_SPMI_ADC_TM5=y
