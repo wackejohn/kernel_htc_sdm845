@@ -504,9 +504,10 @@ static int dw7912_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "failed to read chip ID\n");
 	dev_info(dev, "chip ID 0x%02x\n", ret);
 
-	ret = dw7912_write(dw, DW7912_SW_RESET, 0x01);
-	if (!ret)
-		ret = dw7912_write(dw, DW7912_BOOST_OPTION, 0x06);
+	/* The chip resets before it acks, so this write reports -EIO. */
+	dw7912_write(dw, DW7912_SW_RESET, 0x01);
+	msleep(2);
+	ret = dw7912_write(dw, DW7912_BOOST_OPTION, 0x06);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to reset chip\n");
 
