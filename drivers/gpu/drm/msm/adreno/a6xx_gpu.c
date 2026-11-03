@@ -2072,14 +2072,6 @@ static void a6xx_llc_slices_init(struct platform_device *pdev,
 	if (adreno_has_gmu_wrapper(&a6xx_gpu->base))
 		return;
 
-	/*
-	 * On the HTC U12+, TZ's PAS init_image call never returns while the
-	 * GPU slices are active, and the watchdog resets the SoC. The slice
-	 * table matches HTC's downstream kernel; run the GPU without LLCC.
-	 */
-	if (of_machine_is_compatible("htc,imedugl"))
-		return;
-
 	a6xx_gpu->llc_slice = llcc_slice_getd(LLCC_GPU);
 	a6xx_gpu->htw_llc_slice = llcc_slice_getd(LLCC_GPUHTW);
 }
