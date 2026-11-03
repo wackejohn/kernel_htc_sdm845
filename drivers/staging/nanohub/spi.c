@@ -199,7 +199,7 @@ static int spi_bl_open(const void *data)
 	const struct nanohub_spi_data *spi_data = data;
 	int ret;
 
-	spi_bus_lock(spi_data->device->master);
+	spi_bus_lock(spi_data->device->controller);
 	spi_data->device->max_speed_hz = 1000000;
 	spi_data->device->mode = SPI_MODE_0;
 	spi_data->device->bits_per_word = 8;
@@ -215,7 +215,7 @@ static void spi_bl_close(const void *data)
 	const struct nanohub_spi_data *spi_data = data;
 
 	gpio_set_value(spi_data->cs, 1);
-	spi_bus_unlock(spi_data->device->master);
+	spi_bus_unlock(spi_data->device->controller);
 }
 
 static uint8_t spi_bl_sync(const void *data)
@@ -457,7 +457,7 @@ static int nanohub_spi_open(void *data)
 	int ret;
 
 	down(&spi_data->spi_sem);
-	spi_bus_lock(spi_data->device->master);
+	spi_bus_lock(spi_data->device->controller);
 	spi_data->device->max_speed_hz = 8000000;
 	spi_data->device->mode = SPI_MODE_0;
 	spi_data->device->bits_per_word = 8;
@@ -475,7 +475,7 @@ static void nanohub_spi_close(void *data)
 	struct nanohub_spi_data *spi_data = data;
 
 	gpio_set_value(spi_data->cs, 1);
-	spi_bus_unlock(spi_data->device->master);
+	spi_bus_unlock(spi_data->device->controller);
 	up(&spi_data->spi_sem);
 	udelay(60);
 }
@@ -524,7 +524,7 @@ static int nanohub_spi_probe(struct spi_device *spi)
 
 	pr_info("%s++: [v02-Flash FW retry when != CMD_ACK]\n", __func__);
 
-	iio_dev = iio_device_alloc(sizeof(struct nanohub_spi_data));
+	iio_dev = iio_device_alloc(&spi->dev, sizeof(struct nanohub_spi_data));
 
 	iio_dev = nanohub_probe(&spi->dev, iio_dev);
 
@@ -588,7 +588,7 @@ static int nanohub_spi_probe(struct spi_device *spi)
 	return 0;
 }
 
-static int nanohub_spi_remove(struct spi_device *spi)
+static void nanohub_spi_remove(struct spi_device *spi)
 {
 	struct nanohub_spi_data *spi_data;
 	struct iio_dev *iio_dev;
@@ -601,7 +601,7 @@ static int nanohub_spi_remove(struct spi_device *spi)
 		gpio_free(spi_data->cs);
 	}
 
-	return nanohub_remove(iio_dev);
+	nanohub_remove(iio_dev);
 }
 
 static int nanohub_spi_suspend(struct device *dev)
@@ -636,6 +636,12 @@ static struct spi_device_id nanohub_spi_id[] = {
 	{},
 };
 
+static const struct of_device_id nanohub_spi_of_match[] = {
+	{ .compatible = "htc,nanohub" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, nanohub_spi_of_match);
+
 static const struct dev_pm_ops nanohub_spi_pm_ops = {
 	.suspend = nanohub_spi_suspend,
 	.resume = nanohub_spi_resume,
@@ -646,6 +652,7 @@ static struct spi_driver nanohub_spi_driver = {
 		   .name = NANOHUB_NAME,
 		   .owner = THIS_MODULE,
 		   .pm = &nanohub_spi_pm_ops,
+		   .of_match_table = nanohub_spi_of_match,
 		   },
 	.probe = nanohub_spi_probe,
 	.remove = nanohub_spi_remove,

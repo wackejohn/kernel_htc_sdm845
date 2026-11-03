@@ -52,7 +52,11 @@
 #endif
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
 #include <linux/thermal.h>
-#include <linux/htc_flags.h>
+/* No HTC boot mode flags on mainline: always a normal boot. */
+static const char *htc_get_bootmode(void)
+{
+	return "normal";
+}
 static bool mfgmode = false;
 static bool drop_buf_change_flag = false;	//a switch to control if drop_buf flag can be set by other drivers
 static unsigned int tamper_flag = 0;
@@ -144,7 +148,7 @@ static int nanohub_get_log(struct nanohub_data *data);
 static int nanohub_get_temperature(void);
 #endif
 
-#ifdef CONFIG_DRM
+#ifdef NANOHUB_DISPLAY_NOTIFIER
 static int drm_notifier_callback(struct notifier_block *self,
 					 unsigned long event, void *data)
 {
@@ -193,7 +197,7 @@ static int drm_notifier_callback(struct notifier_block *self,
 }
 #endif
 
-#ifdef CONFIG_FB
+#ifdef NANOHUB_DISPLAY_NOTIFIER_FB
 static int fb_notifier_callback(struct notifier_block *self,
 					 unsigned long event, void *data)
 {
@@ -447,7 +451,7 @@ static int nanohub_get_temperature(void)
 		pr_info("nanohub_get_temp: get_zone failed.\n");
 		return -1;
 	}
-	ret = tzd->ops->get_temp(tzd, &temperature);
+	ret = thermal_zone_get_temp(tzd, &temperature);
 	if(ret) {
 		pr_info("nanohub_get_temp: get_temp failed.\n");
 		return -1;
@@ -1161,7 +1165,7 @@ static ssize_t set_vibrate_ms(struct device *dev,
 static int nanohub_get_log(struct nanohub_data *data)
 {
 	uint8_t buffer;
-	struct timespec ts, ts_t;
+	struct timespec64 ts, ts_t;
 	struct rtc_time tm;
 
 	if (request_wakeup_timeout(data, WAKEUP_TIMEOUT_MS))
@@ -1170,11 +1174,11 @@ static int nanohub_get_log(struct nanohub_data *data)
 	if (nanohub_comms_tx_rx_retrans
 		(data, CMD_COMMS_GET_HTC_LOG, NULL, 0, &buffer,
 		sizeof(buffer), false, 10, 10) == sizeof(buffer)) {
-		get_monotonic_boottime(&ts);
-		getnstimeofday(&ts_t);
-		rtc_time_to_tm(ts_t.tv_sec, &tm);
+		ktime_get_boottime_ts64(&ts);
+		ktime_get_real_ts64(&ts_t);
+		rtc_time64_to_tm(ts_t.tv_sec, &tm);
 		pr_info("nanohub: %s: time: %ld.%03ld (%d-%02d-%02d %02d:%02d:%02d.%03lu UTC)\n",
-			__func__, ts.tv_sec, ts.tv_nsec/1000000,
+			__func__, (long)ts.tv_sec, ts.tv_nsec/1000000,
 			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
 			tm.tm_hour, tm.tm_min, tm.tm_sec, ts_t.tv_nsec/1000000);
 	} else {
@@ -1433,22 +1437,21 @@ static unsigned int nanohub_poll(struct file *, poll_table *);
 static int nanohub_release(struct inode *, struct file *);
 
 static struct class *sensor_class;
-static struct timespec first_err_ts;
+static struct timespec64 first_err_ts;
 static int major;
 
 static const struct gpio_config gconf[] = {
 	{ PLAT_GPIO_DEF(nreset, GPIOF_OUT_INIT_HIGH) },
 	{ PLAT_GPIO_DEF(wakeup, GPIOF_OUT_INIT_HIGH) },
 	{ PLAT_GPIO_DEF(boot0, GPIOF_OUT_INIT_LOW) },
-	{ PLAT_GPIO_DEF_IRQ(irq1, GPIOF_DIR_IN, 0) },
-	{ PLAT_GPIO_DEF_IRQ(irq2, GPIOF_DIR_IN, GPIO_OPT_OPTIONAL) },
+	{ PLAT_GPIO_DEF_IRQ(irq1, GPIOF_IN, 0) },
+	{ PLAT_GPIO_DEF_IRQ(irq2, GPIOF_IN, GPIO_OPT_OPTIONAL) },
 /* HTC_START */
-	{ PLAT_GPIO_DEF_OPT(handshaking, GPIOF_DIR_IN, GPIO_OPT_OPTIONAL) },
+	{ PLAT_GPIO_DEF_OPT(handshaking, GPIOF_IN, GPIO_OPT_OPTIONAL) },
 /* HTC_END */
 };
 
 static const struct iio_info nanohub_iio_info = {
-	.driver_module = THIS_MODULE,
 };
 
 static const struct file_operations nanohub_fileops = {
@@ -1654,8 +1657,8 @@ static inline int nanohub_get_state(struct nanohub_data *data)
 	if (!(cond)) {							\
 		for (;;) {						\
 			__wait.flags &= ~WQ_FLAG_EXCLUSIVE;		\
-			if (list_empty(&__wait.task_list))		\
-				__add_wait_queue_tail(&(q), &__wait);	\
+			if (list_empty(&__wait.entry))		\
+				__add_wait_queue_entry_tail(&(q), &__wait);	\
 			set_current_state(TASK_INTERRUPTIBLE);		\
 			if ((cond))					\
 				break;					\
@@ -1673,8 +1676,8 @@ static inline int nanohub_get_state(struct nanohub_data *data)
 			}						\
 		}							\
 		__set_current_state(TASK_RUNNING);			\
-		if (!list_empty(&__wait.task_list))			\
-			list_del_init(&__wait.task_list);		\
+		if (!list_empty(&__wait.entry))			\
+			list_del_init(&__wait.entry);		\
 		else if (__ret == -ERESTARTSYS &&			\
 			 /*reimplementation of wait_abort_exclusive() */\
 			 waitqueue_active(&(q)))			\
@@ -2752,7 +2755,7 @@ static void nanohub_process_buffer(struct nanohub_data *data,
 	/* (for wakeup interrupts): hold a wake lock for 250ms so the sensor hal
 	 * has time to grab its own wake lock */
 	if (wakeup)
-		__pm_wakeup_event(&data->wakesrc_read, msecs_to_jiffies(250));
+		__pm_wakeup_event(data->wakesrc_read, 250);
 	release_wakeup(data);
 
 /* HTC_START */
@@ -2767,15 +2770,12 @@ static int nanohub_kthread(void *arg)
 	struct nanohub_data *data = (struct nanohub_data *)arg;
 	struct nanohub_buf *buf = NULL;
 	int ret = 0;
-	struct timespec curr_ts;
+	struct timespec64 curr_ts;
 	uint32_t clear_interrupts[8] = { 0x00000006 };
 	struct device *sensor_dev = data->io[ID_NANOHUB_SENSOR].dev;
-	static const struct sched_param param = {
-		.sched_priority = (MAX_USER_RT_PRIO/2)-1,
-	};
 
 	data->err_cnt = 0;
-	sched_setscheduler(current, SCHED_FIFO, &param);
+	sched_set_fifo(current);
 	nanohub_set_state(data, ST_IDLE);
 
 	while (!kthread_should_stop()) {
@@ -2787,7 +2787,7 @@ static int nanohub_kthread(void *arg)
 			nanohub_set_state(data, ST_RUNNING);
 			break;
 		case ST_ERROR:
-			get_monotonic_boottime(&curr_ts);
+			ktime_get_boottime_ts64(&curr_ts);
 			if (curr_ts.tv_sec - first_err_ts.tv_sec > ERR_RESET_TIME_SEC
 				&& data->err_cnt > ERR_RESET_COUNT) {
 				dev_info(sensor_dev, "hard reset due to consistent error\n");
@@ -2837,7 +2837,7 @@ static int nanohub_kthread(void *arg)
 			} else {
 				release_wakeup(data);
 				if (data->err_cnt == 0)
-					get_monotonic_boottime(&first_err_ts);
+					ktime_get_boottime_ts64(&first_err_ts);
 
 				if (++data->err_cnt >= ERR_WARNING_COUNT) {
 					dev_err(sensor_dev,
@@ -2881,7 +2881,6 @@ static struct nanohub_platform_data *nanohub_parse_dt(struct device *dev)
 	struct nanohub_platform_data *pdata;
 	struct device_node *dt = dev->of_node;
 	const uint32_t *tmp;
-	struct property *prop;
 	uint32_t u, i;
 	int ret;
 
@@ -2944,8 +2943,7 @@ static struct nanohub_platform_data *nanohub_parse_dt(struct device *dev)
 		/* TODO: investigate replacing with of_property_read_u32_array
 		 */
 		i = 0;
-		of_property_for_each_u32(dt, "sensorhub,flash-banks", prop, tmp,
-					 u) {
+		of_property_for_each_u32(dt, "sensorhub,flash-banks", u) {
 			if (i / 3 >= pdata->num_flash_banks)
 				break;
 			switch (i % 3) {
@@ -2977,8 +2975,7 @@ static struct nanohub_platform_data *nanohub_parse_dt(struct device *dev)
 		/* TODO: investigate replacing with of_property_read_u32_array
 		 */
 		i = 0;
-		of_property_for_each_u32(dt, "sensorhub,shared-flash-banks",
-					 prop, tmp, u) {
+		of_property_for_each_u32(dt, "sensorhub,shared-flash-banks", u) {
 			if (i / 3 >= pdata->num_shared_flash_banks)
 				break;
 			switch (i % 3) {
@@ -3168,7 +3165,7 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 	}
 
 	if (own_iio_dev) {
-		iio_dev = iio_device_alloc(sizeof(struct nanohub_data));
+		iio_dev = iio_device_alloc(dev, sizeof(struct nanohub_data));
 		if (!iio_dev)
 			return ERR_PTR(-ENOMEM);
 	}
@@ -3197,7 +3194,7 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 	for (i = 0; i < READ_QUEUE_DEPTH; i++)
 		nanohub_io_put_buf(&data->free_pool, &buf[i]);
 	atomic_set(&data->kthread_run, 0);
-	wakeup_source_init(&data->wakesrc_read, "nanohub_wakesrc_read");
+	data->wakesrc_read = wakeup_source_register(dev, "nanohub_wakesrc_read");
 
 	atomic_set(&data->lock_mode, LOCK_MODE_NONE);
 	atomic_set(&data->wakeup_cnt, 0);
@@ -3219,7 +3216,7 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 		goto fail_irq;
 	}
 
-	htc_optical_sensors_class = class_create(THIS_MODULE, "optical_sensors");
+	htc_optical_sensors_class = class_create("optical_sensors");
 	if (IS_ERR(htc_optical_sensors_class)) {
 		ret = PTR_ERR(htc_optical_sensors_class);
 		pr_err("%s: could not allocate htc_optical_sensors_class, ret = %d\n", __func__, ret);
@@ -3320,11 +3317,11 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 	hallsensor_register_notifier(&hallsensor_status_handler);
 #endif
 #ifdef CONFIG_NANOHUB_HTC_LOG
-#ifdef CONFIG_DRM
+#ifdef NANOHUB_DISPLAY_NOTIFIER
 	data->drm_notifier.notifier_call = drm_notifier_callback;
 	msm_drm_register_client(&data->drm_notifier);
 #endif
-#ifdef CONFIG_FB
+#ifdef NANOHUB_DISPLAY_NOTIFIER_FB
 	data->fb_notifier.notifier_call = fb_notifier_callback;
 	fb_register_client(&data->fb_notifier);
 #endif
@@ -3346,7 +3343,7 @@ fail_dev:
 fail_irq:
 	nanohub_release_gpios_irqs(data);
 fail_gpio:
-	wakeup_source_trash(&data->wakesrc_read);
+	wakeup_source_unregister(data->wakesrc_read);
 	vfree(buf);
 fail_vma:
 	if (own_iio_dev)
@@ -3404,7 +3401,7 @@ int nanohub_remove(struct iio_dev *iio_dev)
 	nanohub_destroy_devices(data);
 	iio_device_unregister(iio_dev);
 	nanohub_release_gpios_irqs(data);
-	wakeup_source_trash(&data->wakesrc_read);
+	wakeup_source_unregister(data->wakesrc_read);
 	vfree(data->vbuf);
 	iio_device_free(iio_dev);
 
@@ -3415,7 +3412,7 @@ int nanohub_suspend(struct iio_dev *iio_dev)
 {
 	struct nanohub_data *data = iio_priv(iio_dev);
 	int ret;
-	struct timespec ts;
+	struct timespec64 ts;
 
 	pr_info("%s++\n", __func__);
 
@@ -3446,8 +3443,8 @@ int nanohub_suspend(struct iio_dev *iio_dev)
 		if (cnt < max_cnt) {
 			dev_dbg(&iio_dev->dev, "%s: cnt=%d\n", __func__, cnt);
 			ret = enable_irq_wake(data->irq1);
-			get_monotonic_boottime(&ts);
-			pr_info("%s: ret=%d, irq1=%d, irq2=%d, time: %ld.%03ld\n", __func__, ret, nanohub_irq1_fired(data), nanohub_irq2_fired(data), ts.tv_sec, ts.tv_nsec/1000000);
+			ktime_get_boottime_ts64(&ts);
+			pr_info("%s: ret=%d, irq1=%d, irq2=%d, time: %ld.%03ld\n", __func__, ret, nanohub_irq1_fired(data), nanohub_irq2_fired(data), (long)ts.tv_sec, ts.tv_nsec/1000000);
 			return 0;
 		}
 		ret = -EBUSY;
@@ -3461,8 +3458,8 @@ int nanohub_suspend(struct iio_dev *iio_dev)
 			 __func__);
 	}
 
-	get_monotonic_boottime(&ts);
-	pr_info("%s--: irq1=%d, irq2=%d, time: %ld.%03ld\n", __func__, nanohub_irq1_fired(data), nanohub_irq2_fired(data), ts.tv_sec, ts.tv_nsec/1000000);
+	ktime_get_boottime_ts64(&ts);
+	pr_info("%s--: irq1=%d, irq2=%d, time: %ld.%03ld\n", __func__, nanohub_irq1_fired(data), nanohub_irq2_fired(data), (long)ts.tv_sec, ts.tv_nsec/1000000);
 
 	return ret;
 }
@@ -3470,15 +3467,15 @@ int nanohub_suspend(struct iio_dev *iio_dev)
 int nanohub_resume(struct iio_dev *iio_dev)
 {
 	struct nanohub_data *data = iio_priv(iio_dev);
-	struct timespec ts;
+	struct timespec64 ts;
 	int ret;
 
 	pr_info("%s++\n", __func__);
 
 	ret = disable_irq_wake(data->irq1);
 
-	get_monotonic_boottime(&ts);
-	pr_info("%s: ret=%d, irq1=%d, irq2=%d, time: %ld.%03ld, w hall\n", __func__, ret, nanohub_irq1_fired(data), nanohub_irq2_fired(data), ts.tv_sec, ts.tv_nsec/1000000);
+	ktime_get_boottime_ts64(&ts);
+	pr_info("%s: ret=%d, irq1=%d, irq2=%d, time: %ld.%03ld, w hall\n", __func__, ret, nanohub_irq1_fired(data), nanohub_irq2_fired(data), (long)ts.tv_sec, ts.tv_nsec/1000000);
 
 	nanohub_wakeup_unlock(data);
 
@@ -3498,7 +3495,7 @@ static int __init nanohub_init(void)
 /* HTC_START */
 	int i;
 
-	htc_sensorhub_class = class_create(THIS_MODULE, "htc_sensorhub");
+	htc_sensorhub_class = class_create("htc_sensorhub");
 	if (IS_ERR(htc_sensorhub_class)) {
 		ret = PTR_ERR(htc_sensorhub_class);
 		pr_err("%s: could not allocate htc_sensorhub_class, ret = %d\n", __func__, ret);
@@ -3518,7 +3515,7 @@ static int __init nanohub_init(void)
 	}
 /* HTC_END */
 
-	sensor_class = class_create(THIS_MODULE, "nanohub");
+	sensor_class = class_create("nanohub");
 	if (IS_ERR(sensor_class)) {
 		ret = PTR_ERR(sensor_class);
 		pr_err("nanohub: class_create failed; err=%d\n", ret);

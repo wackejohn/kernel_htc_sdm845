@@ -343,9 +343,10 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		/* V_SR_2V85: sensor hub and its sensors */
 		vreg_l19a_2p8: ldo19 {
-			regulator-min-microvolt = <2800000>;
-			regulator-max-microvolt = <3312000>;
+			regulator-min-microvolt = <2856000>;
+			regulator-max-microvolt = <2856000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
 			regulator-boot-on;
@@ -573,6 +574,21 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	qup_spi12_nocs: qup-spi12-nocs-state {
+		pins = "gpio49", "gpio50", "gpio51";
+		function = "qup12";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	sensorhub_cs_default: sensorhub-cs-default-state {
+		pins = "gpio52";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+		output-high;
 	};
 
 	sensorhub_handshaking_default: sensorhub-handshaking-default-state {
@@ -864,27 +880,51 @@
 };
 
 &spi12 {
-	status = "disabled";
+	/*
+	 * The nanohub driver drives chip select itself (sensorhub,spi-cs-gpio)
+	 * and holds it across several transfers, so GPIO 52 is left out of
+	 * the SE's pins.
+	 */
 	pinctrl-names = "default";
-	pinctrl-0 = <&qup_spi12_default>;
+	pinctrl-0 = <&qup_spi12_nocs>;
 
-	sensorhub: sensorhub@0 {
-		compatible = "htc,nanohub-edge", "htc,nanohub", "nanohub";
+	status = "okay";
+
+	/*
+	 * STM32L4 running Google's nanohub firmware: light, proximity, motion
+	 * and Edge Sense. Properties as in HTC's sdm845-htc-nanohub.dtsi.
+	 */
+	sensorhub@0 {
+		compatible = "htc,nanohub";
 		reg = <0>;
-		spi-max-frequency = <10000000>;
+		spi-max-frequency = <50000000>;
 
-		interrupt-parent = <&tlmm>;
-		interrupts = <122 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 69 GPIO_ACTIVE_LOW>;
-		wakeup-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
-		irq1-gpios = <&tlmm 122 GPIO_ACTIVE_LOW>;
-		irq2-gpios = <&tlmm 129 GPIO_ACTIVE_LOW>;
-		boot0-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
-		handshaking-gpios = <&tlmm 26 GPIO_ACTIVE_HIGH>;
-		snt-reset-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		sensorhub,nreset-gpio = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+		sensorhub,boot0-gpio = <&tlmm 101 GPIO_ACTIVE_HIGH>;
+		sensorhub,wakeup-gpio = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+		sensorhub,irq1-gpio = <&tlmm 122 GPIO_ACTIVE_HIGH>;
+		sensorhub,irq2-gpio = <&tlmm 129 GPIO_ACTIVE_HIGH>;
+		sensorhub,handshaking-gpio = <&tlmm 26 GPIO_ACTIVE_HIGH>;
+		sensorhub,spi-cs-gpio = <&tlmm 52 GPIO_ACTIVE_HIGH>;
+		sensorhub,bl-addr = <0x08000000>;
+		sensorhub,kernel-addr = <0x0800c000>;
+		sensorhub,shared-addr = <0x08040000>;
+		sensorhub,flash-banks = <0 0x08000000 0x04000>,
+					<3 0x0800c000 0x04000>,
+					<4 0x08010000 0x10000>,
+					<5 0x08020000 0x20000>;
+		sensorhub,num-flash-banks = <4>;
+		sensorhub,shared-flash-banks = <6 0x08040000 0x20000>,
+					       <7 0x08060000 0x20000>;
+		sensorhub,num-shared-flash-banks = <2>;
+		sensorhub,flash-page-size = <2048>;
+		sensorhub,gesture-vibrate-ms = <25>;
+		sensorhub,gpio1 = <&tlmm 23 GPIO_ACTIVE_HIGH>;
+		sensorhub,gpio2 = <&tlmm 25 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-names = "default";
-		pinctrl-0 = <&sensorhub_ctrl_default &sensorhub_handshaking_default &clk_out_default &snt_default>;
+		pinctrl-0 = <&sensorhub_ctrl_default &sensorhub_handshaking_default
+			     &sensorhub_cs_default &clk_out_default>;
 	};
 };
 

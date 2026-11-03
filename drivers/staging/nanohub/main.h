@@ -24,13 +24,14 @@
 #include <linux/input.h>
 #ifdef CONFIG_NANOHUB_HTC_LOG
 #include <linux/notifier.h>
-#ifdef CONFIG_DRM
-#include <linux/msm_drm_notify.h>
 #endif
-#ifdef CONFIG_FB
-#include <linux/fb.h>
-#endif
-#endif
+
+/*
+ * The display blank notifiers (msm_drm_notify and fbdev) only exist in the
+ * downstream kernel. Mainline DRM has no equivalent, so the hooks that told
+ * the hub about screen on/off are compiled out.
+ */
+#undef NANOHUB_DISPLAY_NOTIFIER
 
 #include "comms.h"
 #include "bl.h"
@@ -86,7 +87,7 @@ struct nanohub_data {
 	atomic_t thread_state;
 	wait_queue_head_t kthread_wait;
 
-	struct wakeup_source wakesrc_read;
+	struct wakeup_source *wakesrc_read;
 
 	struct nanohub_io free_pool;
 
@@ -137,10 +138,10 @@ struct nanohub_data {
 
 	struct vib_trigger *vib_trigger;
 #ifdef CONFIG_NANOHUB_HTC_LOG
-#ifdef CONFIG_DRM
+#ifdef NANOHUB_DISPLAY_NOTIFIER
 	struct notifier_block drm_notifier;
 #endif
-#ifdef CONFIG_FB
+#ifdef NANOHUB_DISPLAY_NOTIFIER_FB
 	struct notifier_block fb_notifier;
 #endif
 #endif

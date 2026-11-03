@@ -1041,7 +1041,7 @@ uint8_t nanohub_bl_download(struct nanohub_data *data, uint32_t addr,
 	const struct nanohub_platform_data *pdata = data->pdata;
 	uint8_t status;
 	uint8_t *ptr;
-	struct timeval ts, te;
+	struct timespec64 ts, te;
 
 	if (pdata->num_flash_banks > MAX_FLASH_BANKS) {
 		status = CMD_NACK;
@@ -1069,7 +1069,7 @@ uint8_t nanohub_bl_download(struct nanohub_data *data, uint32_t addr,
 	}
 
 	LOG_STAT_TIME_RESET();
-	do_gettimeofday(&ts);
+	ktime_get_real_ts64(&ts);
 
 	if (pdata->flash_page_size)
 		status = CMD_ACK;
@@ -1089,13 +1089,13 @@ uint8_t nanohub_bl_download(struct nanohub_data *data, uint32_t addr,
 				nanohub_bl_download_by_sector(data, addr, image,
 							      ptr, length);
 	}
-	do_gettimeofday(&te);
+	ktime_get_real_ts64(&te);
 
 	LOG_STAT_TIME_LOG();
 
 	pr_info("nanohub: MCU flash global execution time: %ldms\n",
-		1000 * (te.tv_sec - ts.tv_sec) +
-		(te.tv_usec - ts.tv_usec) / 1000);
+		(long)(1000 * (te.tv_sec - ts.tv_sec) +
+		       (te.tv_nsec - ts.tv_nsec) / 1000000));
 
 	vfree(ptr);
 out:
