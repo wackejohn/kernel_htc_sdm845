@@ -1376,6 +1376,37 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+/*
+ * A bootloader that leaves a command mode panel lit may also leave pingpong
+ * autorefresh on, so the hardware keeps pushing the splash frame on every TE.
+ * Stop it before anything touches clocks or the DSI PLL, or a transfer gets
+ * cut short and the panel keeps a corrupt line until the first commit.
+ */
+static void dpu_kms_stop_splash_autorefresh(struct dpu_kms *dpu_kms)
+{
+	const struct dpu_mdss_cfg *cat = of_device_get_match_data(&dpu_kms->pdev->dev);
+	bool stopped = false;
+	u32 i;
+
+	if (!cat || !dpu_kms->mmio)
+		return;
+
+	for (i = 0; i < cat->pingpong_count; i++) {
+		void __iomem *reg = dpu_kms->mmio + cat->pingpong[i].base + 0x30;
+
+		if (readl_relaxed(reg) & BIT(31)) {
+			writel(0, reg);
+			stopped = true;
+		}
+	}
+
+	/* Let the frame in flight finish: one transfer takes under 17 ms. */
+	if (stopped) {
+		msleep(40);
+		dev_info(&dpu_kms->pdev->dev, "stopped bootloader autorefresh\n");
+	}
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1418,6 +1449,8 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		ret = dpu_kms_mmap_dpu(dpu_kms);
 	if (ret)
 		return ret;
+
+	dpu_kms_stop_splash_autorefresh(dpu_kms);
 
 	ret = dpu_kms_parse_data_bus_icc_path(dpu_kms);
 	if (ret)
