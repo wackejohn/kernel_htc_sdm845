@@ -77,6 +77,15 @@
 	};
 
 	reserved-memory {
+		/* PAS metadata for TZ; must stay out of the linear map. */
+		scm_mem: scm-mem {
+			compatible = "shared-dma-pool";
+			size = <0 0x400000>;
+			alignment = <0 0x100000>;
+			alloc-ranges = <0 0x80000000 0 0x80000000>;
+			no-map;
+		};
+
 		/* HTC-specific: Reserved region before hyp (0x85200000 - 0x85500000) */
 		htc_reserve1_mem: memory@85200000 {
 			reg = <0 0x85200000 0 0x300000>;
@@ -1187,13 +1196,18 @@
 
 &{/firmware/scm} {
 	/*
-	 * TZ checks PAS image signatures with the crypto engine. Without a CE
-	 * clock and bandwidth vote the PAS init call for IPA (pas_id 15) never
-	 * returns: the CPU stays in TZ until the watchdog resets the SoC.
-	 * HTC's downstream kernel votes the same path around every PAS call
+	 * TZ checks PAS image signatures with the crypto engine. HTC's
+	 * downstream kernel votes this path around every PAS call
 	 * (scm_pas_enable_bw).
 	 */
 	clocks = <&rpmhcc RPMH_CE_CLK>;
 	clock-names = "core";
 	interconnects = <&aggre2_noc MASTER_CRYPTO 0 &mem_noc SLAVE_EBI1 0>;
+	/*
+	 * TZ puts the PAS metadata blob under XPU protection during
+	 * init_image. Allocated from CMA, the blob still has a cacheable
+	 * alias in the linear map, and a speculative access to it is an XPU
+	 * violation that resets the SoC (seen on the IPA GSI load).
+	 */
+	memory-region = <&scm_mem>;
 };
