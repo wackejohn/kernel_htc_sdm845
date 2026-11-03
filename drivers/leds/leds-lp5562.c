@@ -290,7 +290,8 @@ static ssize_t lp5562_store_pattern(struct device *dev,
 	if (ret)
 		return ret;
 
-	if (mode > num_patterns || !ptn)
+	/* 0 stops the engines, with or without predefined patterns. */
+	if (mode && (mode > num_patterns || !ptn))
 		return -EINVAL;
 
 	guard(mutex)(&chip->lock);
@@ -354,10 +355,22 @@ static ssize_t lp5562_store_engine_mux(struct device *dev,
 
 static LP55XX_DEV_ATTR_WO(led_pattern, lp5562_store_pattern);
 static LP55XX_DEV_ATTR_WO(engine_mux, lp5562_store_engine_mux);
+LP55XX_DEV_ATTR_ENGINE_MODE(1);
+LP55XX_DEV_ATTR_ENGINE_MODE(2);
+LP55XX_DEV_ATTR_ENGINE_MODE(3);
+LP55XX_DEV_ATTR_ENGINE_LOAD(1);
+LP55XX_DEV_ATTR_ENGINE_LOAD(2);
+LP55XX_DEV_ATTR_ENGINE_LOAD(3);
 
 static struct attribute *lp5562_attributes[] = {
 	&dev_attr_led_pattern.attr,
 	&dev_attr_engine_mux.attr,
+	&dev_attr_engine1_mode.attr,
+	&dev_attr_engine2_mode.attr,
+	&dev_attr_engine3_mode.attr,
+	&dev_attr_engine1_load.attr,
+	&dev_attr_engine2_load.attr,
+	&dev_attr_engine3_load.attr,
 	NULL,
 };
 
