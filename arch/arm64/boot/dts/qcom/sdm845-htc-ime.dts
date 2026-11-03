@@ -576,6 +576,15 @@
 		bias-disable;
 	};
 
+	/* GPIO 43: the DW7912's trigger line, an input on this side */
+	dw7912_trig_default: dw7912-trig-default-state {
+		pins = "gpio43";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	qup_spi12_nocs: qup-spi12-nocs-state {
 		pins = "gpio49", "gpio50", "gpio51";
 		function = "qup12";
@@ -1134,9 +1143,27 @@
 	vdds-supply = <&vdda_mipi_dsi1_pll>;
 };
 
+/* The vibrator is the DW7912 on i2c11; nothing is wired to these haptics. */
 &pmi8998_haptics {
+	status = "disabled";
+};
+
+&qup_i2c11_default {
+	drive-strength = <8>;
+};
+
+&i2c11 {
+	clock-frequency = <400000>;
 	status = "okay";
-	qcom,wave-play-rate-us = <6667>;
+
+	vibrator@59 {
+		compatible = "dongwoon,dw7912";
+		reg = <0x59>;
+		enable-gpios = <&tlmm 127 GPIO_ACTIVE_HIGH>;
+		dongwoon,resonant-frequency-hz = <153>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dw7912_trig_default>;
+	};
 };
 
 &crypto {

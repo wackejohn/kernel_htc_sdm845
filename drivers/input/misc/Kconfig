@@ -901,6 +901,17 @@ config INPUT_IDEAPAD_SLIDEBAR
 	  To compile this driver as a module, choose M here: the
 	  module will be called ideapad_slidebar.
 
+config INPUT_DW7912
+	tristate "Dongwoon DW7912 haptic driver"
+	depends on I2C && LEDS_CLASS
+	help
+	  Say Y here to enable support for the Dongwoon DW7912 haptic
+	  driver, the vibrator of the HTC U12+. It is controlled through
+	  the "vibrator" LED class device.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called dw7912.
+
 config INPUT_SNT8100
 	tristate "Sentons SNT8100 Edge Sensor support"
 	depends on SPI
