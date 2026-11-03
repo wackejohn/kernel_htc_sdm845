@@ -1025,18 +1025,7 @@
 };
 
 &ipa {
-	/*
-	 * Disabled for now: with this node enabled the SoC hard-resets about
-	 * 0.1 s after vold starts in the "on fs" stage, with no kernel message
-	 * even at loglevel=8 and nothing left in pstore. It happens whether the
-	 * driver is built in (probe fails, no firmware yet) or a module that
-	 * has not even been loaded, so it is the enabled node itself; the same
-	 * image with this node disabled boots to the launcher. Suspect the
-	 * apps_smmu stream mapping for SIDs 0x720/0x722, which the device gets
-	 * as soon as it is created. Without IPA the modem crashes about every
-	 * 40 s.
-	 */
-	status = "disabled";
+	status = "okay";
 	firmware-name = "qcom/sdm845/HTC/imedugl/ipa_fws.mdt";
 };
 
@@ -1196,3 +1185,15 @@
 	status = "disabled";
 };
 
+&{/firmware/scm} {
+	/*
+	 * TZ checks PAS image signatures with the crypto engine. Without a CE
+	 * clock and bandwidth vote the PAS init call for IPA (pas_id 15) never
+	 * returns: the CPU stays in TZ until the watchdog resets the SoC.
+	 * HTC's downstream kernel votes the same path around every PAS call
+	 * (scm_pas_enable_bw).
+	 */
+	clocks = <&rpmhcc RPMH_CE_CLK>;
+	clock-names = "core";
+	interconnects = <&aggre2_noc MASTER_CRYPTO 0 &mem_noc SLAVE_EBI1 0>;
+};
