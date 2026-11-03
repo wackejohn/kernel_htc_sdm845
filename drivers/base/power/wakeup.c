@@ -19,6 +19,8 @@
 #include <linux/irqdesc.h>
 #include <linux/wakeup_reason.h>
 #include <linux/string.h>
+#include <linux/rcupdate.h>
+#include <linux/kobject.h>
 #include <trace/events/power.h>
 
 #include "power.h"
@@ -576,6 +578,117 @@ static void wakeup_source_activate(struct wakeup_source *ws)
 	trace_wakeup_source_activate(ws->name, cec);
 }
 
+#ifdef CONFIG_PM_WAKEUP_BLOCKER
+/*
+ * Wakeup sources listed in /sys/power/wakeup_blocker never keep the system
+ * awake: their events are dropped, except that a hard wakeup event still
+ * wakes the system up. Based on Boeffla's wakelock blocker (andip71).
+ */
+struct wakeup_blocker_list {
+	struct rcu_head rcu;
+	char names[];	/* ";name1;name2;" */
+};
+
+static struct wakeup_blocker_list __rcu *wakeup_blocker;
+static DEFINE_MUTEX(wakeup_blocker_lock);
+
+static void wakeup_source_deactivate(struct wakeup_source *ws);
+
+static bool wakeup_source_blocked(struct wakeup_source *ws)
+{
+	struct wakeup_blocker_list *list;
+	const char *p;
+	size_t len = strlen(ws->name);
+	bool blocked = false;
+
+	if (!len)
+		return false;
+
+	rcu_read_lock();
+	list = rcu_dereference(wakeup_blocker);
+	for (p = list ? list->names : NULL; p && (p = strstr(p, ws->name)); p++) {
+		if (p[-1] == ';' && p[len] == ';') {
+			blocked = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return blocked;
+}
+
+static ssize_t wakeup_blocker_show(struct kobject *kobj,
+				   struct kobj_attribute *attr, char *buf)
+{
+	struct wakeup_blocker_list *list;
+	ssize_t len = 0;
+
+	rcu_read_lock();
+	list = rcu_dereference(wakeup_blocker);
+	if (list)
+		len = sysfs_emit(buf, "%.*s\n", (int)strlen(list->names) - 2,
+				 list->names + 1);
+	rcu_read_unlock();
+
+	return len ? len : sysfs_emit(buf, "\n");
+}
+
+/* Takes names separated by ';', ',' or whitespace; an empty write clears. */
+static ssize_t wakeup_blocker_store(struct kobject *kobj,
+				    struct kobj_attribute *attr,
+				    const char *buf, size_t n)
+{
+	struct wakeup_blocker_list *list = NULL, *old;
+	char *copy, *cur, *name;
+	size_t len = 1;
+
+	if (n > PAGE_SIZE - 3)
+		return -EINVAL;
+
+	copy = kstrndup(buf, n, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	for (cur = copy; (name = strsep(&cur, "; ,\t\n"));) {
+		if (!*name)
+			continue;
+		if (!list) {
+			list = kzalloc(struct_size(list, names, n + 3),
+				       GFP_KERNEL);
+			if (!list) {
+				kfree(copy);
+				return -ENOMEM;
+			}
+			list->names[0] = ';';
+		}
+		len += sprintf(list->names + len, "%s;", name);
+	}
+	kfree(copy);
+
+	mutex_lock(&wakeup_blocker_lock);
+	old = rcu_replace_pointer(wakeup_blocker, list,
+				  lockdep_is_held(&wakeup_blocker_lock));
+	mutex_unlock(&wakeup_blocker_lock);
+	if (old)
+		kfree_rcu(old, rcu);
+
+	return n;
+}
+
+static struct kobj_attribute wakeup_blocker_attr = __ATTR_RW(wakeup_blocker);
+
+static int __init wakeup_blocker_init(void)
+{
+	return sysfs_create_file(power_kobj, &wakeup_blocker_attr.attr);
+}
+late_initcall(wakeup_blocker_init);
+#else
+static inline bool wakeup_source_blocked(struct wakeup_source *ws)
+{
+	return false;
+}
+#endif /* CONFIG_PM_WAKEUP_BLOCKER */
+
 /**
  * wakeup_source_report_event - Report wakeup event using the given source.
  * @ws: Wakeup source to report the event for.
@@ -583,6 +696,14 @@ static void wakeup_source_activate(struct wakeup_source *ws)
  */
 static void wakeup_source_report_event(struct wakeup_source *ws, bool hard)
 {
+	if (wakeup_source_blocked(ws)) {
+		if (ws->active)
+			wakeup_source_deactivate(ws);
+		if (hard)
+			pm_system_wakeup();
+		return;
+	}
+
 	ws->event_count++;
 	/* This is racy, but the counter is approximate anyway. */
 	if (events_check_enabled)

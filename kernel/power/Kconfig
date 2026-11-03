@@ -192,6 +192,14 @@ config PM_WAKELOCKS
 	Allow user space to create, activate and deactivate wakeup source
 	objects with the help of a sysfs-based interface.
 
+config PM_WAKEUP_BLOCKER
+	bool "Wakeup source blocker"
+	depends on PM_SLEEP
+	help
+	  Add /sys/power/wakeup_blocker, a list of wakeup sources (by name)
+	  whose events are ignored, so that they cannot keep the system out
+	  of suspend. Hard wakeup events from them still wake the system.
+
 config PM_WAKELOCKS_LIMIT
 	int "Maximum number of user space wakeup sources (0 = no limit)"
 	range 0 100000
