@@ -691,9 +691,13 @@
 	regulator-max-microamp = <1500000>;
 };
 
-/* 暂时禁用 Type-C 中枢角色切换，保持固定 peripheral 模式保证 USB 网络 */
+/*
+ * The PMI8998 Type-C block decides the data role and the plug orientation.
+ * The orientation goes to the TUSB544 re-driver, which hands it on to the
+ * QMP PHY: both pick the lane pair in use, as in the stock kernel.
+ */
 &pmi8998_typec {
-	status = "disabled";
+	status = "okay";
 	vdd-vbus-supply = <&pmi8998_vbus>;
 
 	connector {
@@ -958,17 +962,23 @@
 /* 核心控制器与物理层配置 */
 &usb_1 {
 	status = "okay";
-	qcom,select-utmi-as-pipe-clk;
 	pinctrl-names = "default";
 	pinctrl-0 = <&fsa4476_default>;
 };
 
+/*
+ * SuperSpeed through the QMP PHY. The role comes from the Type-C port and
+ * is peripheral while nothing says otherwise (role-switch-default-mode).
+ */
 &usb_1_dwc3 {
 	status = "okay";
-	dr_mode = "peripheral";
-	maximum-speed = "high-speed";
-	phys = <&usb_1_hsphy>;
-	phy-names = "usb2-phy";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmi8998_hs_out>;
 };
 
 &usb_1_hsphy {
@@ -983,7 +993,7 @@
 };
 
 &usb_1_qmpphy {
-	status = "disabled";
+	status = "okay";
 	vdda-phy-supply = <&vreg_l26a_1p2>;
 	vdda-pll-supply = <&vreg_l1a_0p875>;
 
