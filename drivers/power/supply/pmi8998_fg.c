@@ -157,7 +157,13 @@ static int pmi8998_fg_get_capacity(struct pmi8998_fg_chip *chip, int *val)
 	if (cap[0] != cap[1])
 		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
 
-	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
+	/* As in qpnp-fg-gen3: only a full raw SOC reads 100%, and empty 0%. */
+	if (cap[0] == 0xff)
+		*val = 100;
+	else if (cap[0] == 0)
+		*val = 0;
+	else
+		*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
 
 	return 0;
 }
@@ -357,7 +363,14 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		ret = pmi8998_fg_get_capacity(chip, &val->intval);
+		/*
+		 * Charging stops with the monotonic SOC a step short of full
+		 * (0xfe). qpnp-fg-gen3 reports 100% once the charger is done.
+		 */
+		if (chip->chg_psy && chip->status == POWER_SUPPLY_STATUS_FULL)
+			val->intval = 100;
+		else
+			ret = pmi8998_fg_get_capacity(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = pmi8998_fg_get_current(chip, &val->intval);
