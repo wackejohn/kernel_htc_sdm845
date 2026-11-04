@@ -315,6 +315,25 @@ static enum power_supply_property pmi8998_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 };
 
+/*
+ * Ask the charger rather than keep its status from its last change
+ * notification: it does not notify when charging stops and starts again,
+ * and not at all if the cable was in before the fuel gauge probed. Then the
+ * status fell back to the current, which reads "discharging" whenever the
+ * phone draws more than the charger supplies (500 mA from a USB port, with
+ * the screen on), and turned the charging light off.
+ */
+static int pmi8998_fg_charger_status(struct pmi8998_fg_chip *chip)
+{
+	union power_supply_propval val;
+
+	if (!chip->chg_psy ||
+	    power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS, &val))
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+
+	return val.intval;
+}
+
 static int pmi8998_fg_get_property(struct power_supply *psy,
 				   enum power_supply_property psp,
 				   union power_supply_propval *val)
@@ -327,9 +346,9 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		/* Get status from charger if available */
-		if (chip->chg_psy &&
-		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
+		temp = pmi8998_fg_charger_status(chip);
+		if (temp != POWER_SUPPLY_STATUS_UNKNOWN) {
+			val->intval = temp;
 		} else {
 			/*
 			 * Fall back to capacity and current-based
@@ -367,7 +386,7 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 		 * Charging stops with the monotonic SOC a step short of full
 		 * (0xfe). qpnp-fg-gen3 reports 100% once the charger is done.
 		 */
-		if (chip->chg_psy && chip->status == POWER_SUPPLY_STATUS_FULL)
+		if (pmi8998_fg_charger_status(chip) == POWER_SUPPLY_STATUS_FULL)
 			val->intval = 100;
 		else
 			ret = pmi8998_fg_get_capacity(chip, &val->intval);
