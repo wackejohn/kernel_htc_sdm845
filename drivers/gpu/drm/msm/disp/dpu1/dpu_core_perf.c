@@ -141,17 +141,27 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 			(u32)DIV_ROUND_UP_ULL(perf->bw_ctl, 1000));
 }
 
+/*
+ * Sum up the CRTCs' bandwidth. @new_state (may be NULL) is a CRTC state
+ * being checked: count it rather than that CRTC's current state, or a state
+ * over the limit passes the check against the one before it, and every
+ * commit after it fails against it.
+ */
 static void dpu_core_perf_aggregate(struct drm_device *ddev,
 				    enum dpu_crtc_client_type curr_client_type,
+				    struct drm_crtc_state *new_state,
 				    struct dpu_core_perf_params *perf)
 {
 	struct dpu_crtc_state *dpu_cstate;
+	struct drm_crtc_state *tmp_state;
 	struct drm_crtc *tmp_crtc;
 
 	drm_for_each_crtc(tmp_crtc, ddev) {
-		if (tmp_crtc->enabled &&
+		tmp_state = new_state && new_state->crtc == tmp_crtc ?
+			    new_state : tmp_crtc->state;
+		if (tmp_state->enable &&
 		    curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
-			dpu_cstate = to_dpu_crtc_state(tmp_crtc->state);
+			dpu_cstate = to_dpu_crtc_state(tmp_state);
 
 			perf->max_per_pipe_ib = max(perf->max_per_pipe_ib,
 						    dpu_cstate->new_perf.max_per_pipe_ib);
@@ -195,7 +205,7 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 	/* obtain new values */
 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
 
-	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
+	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), state, &perf);
 
 	/* convert bandwidth to kb */
 	bw = DIV_ROUND_UP_ULL(perf.bw_ctl, 1000);
@@ -235,7 +245,7 @@ static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
 		avg_bw = kms->perf.fix_core_ab_vote;
 		peak_bw = kms->perf.fix_core_ib_vote;
 	} else {
-		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
+		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), NULL, &perf);
 
 		avg_bw = div_u64(perf.bw_ctl, 1000); /*Bps_to_icc*/
 		peak_bw = perf.max_per_pipe_ib;
