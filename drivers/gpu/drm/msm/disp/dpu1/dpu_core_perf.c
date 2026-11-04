@@ -209,7 +209,7 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 		DPU_ERROR("no bandwidth limits specified\n");
 		return -E2BIG;
 	} else if (bw > threshold) {
-		DPU_ERROR("exceeds bandwidth: %ukb > %ukb\n", bw,
+		DRM_DEBUG_ATOMIC("exceeds bandwidth: %ukb > %ukb\n", bw,
 				threshold);
 		return -E2BIG;
 	}
