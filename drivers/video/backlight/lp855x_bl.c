@@ -271,6 +271,8 @@ static int lp855x_backlight_register(struct lp855x *lp)
 	memset(&props, 0, sizeof(props));
 	props.type = BACKLIGHT_PLATFORM;
 	props.max_brightness = MAX_BRIGHTNESS;
+	/* The LED current follows the brightness register linearly */
+	props.scale = BACKLIGHT_SCALE_LINEAR;
 
 	if (pdata->initial_brightness > props.max_brightness)
 		pdata->initial_brightness = props.max_brightness;
