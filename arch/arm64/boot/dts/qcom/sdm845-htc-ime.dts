@@ -484,6 +484,15 @@
 	};
 };
 
+/*
+ * "reboot bootloader" goes to U-Boot's fastboot. With no PON reason HTC ABL
+ * boots normally, and U-Boot acts on the "bootonce-bootloader" that Android
+ * leaves in misc. ABL's own fastboot is still there with Power + Volume Down.
+ */
+&pm8998_pon {
+	/delete-property/ mode-bootloader;
+};
+
 &pm8998_resin {
 	status = "disabled";
 };
