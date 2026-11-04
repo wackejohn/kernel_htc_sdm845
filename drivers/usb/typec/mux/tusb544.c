@@ -29,6 +29,8 @@ struct tusb544 {
 	struct device *dev;
 	struct regmap *regmap;
 	struct typec_switch_dev *sw;
+	/* The SoC side (QMP PHY) follows the same orientation */
+	struct typec_switch *typec_switch;
 	enum typec_orientation orientation;
 };
 
@@ -38,10 +40,8 @@ static const struct regmap_config tusb544_regmap_config = {
 };
 
 /* 核心：接收来自 PMI8998 的正反插事件，物理翻转数据线 */
-static int tusb544_set_orientation(struct typec_switch_dev *sw,
-				   enum typec_orientation orientation)
+static int tusb544_apply(struct tusb544 *tusb, enum typec_orientation orientation)
 {
-	struct tusb544 *tusb = typec_switch_get_drvdata(sw);
 	u8 config_val = DISABLE_TX_RX;
 
 	tusb->orientation = orientation;
@@ -70,7 +70,17 @@ static int tusb544_set_orientation(struct typec_switch_dev *sw,
 	dev_dbg(tusb->dev, "TUSB544 orientation set to %d, config=0x%02x\n",
 		orientation, config_val);
 
-	return 0;
+	/*
+	 * The re-driver passes the lane pair in use through to the matching
+	 * SoC lanes (as the stock kernel also flips the QMP PHY by CC).
+	 */
+	return typec_switch_set(tusb->typec_switch, orientation);
+}
+
+static int tusb544_set_orientation(struct typec_switch_dev *sw,
+				   enum typec_orientation orientation)
+{
+	return tusb544_apply(typec_switch_get_drvdata(sw), orientation);
 }
 
 static int tusb544_probe(struct i2c_client *client)
@@ -88,21 +98,27 @@ static int tusb544_probe(struct i2c_client *client)
 	if (IS_ERR(tusb->regmap))
 		return PTR_ERR(tusb->regmap);
 
+	tusb->typec_switch = fwnode_typec_switch_get(dev_fwnode(dev));
+	if (IS_ERR(tusb->typec_switch))
+		return dev_err_probe(dev, PTR_ERR(tusb->typec_switch),
+				     "failed to get the QMP PHY switch\n");
+
 	/* 将自己注册为 Linux 主线的 Type-C 翻转器 (Switch) */
 	sw_desc.drvdata = tusb;
 	sw_desc.fwnode = dev_fwnode(dev);
 	sw_desc.set = tusb544_set_orientation;
 
-	tusb->sw = typec_switch_register(dev, &sw_desc);
-	if (IS_ERR(tusb->sw)) {
-		dev_err(dev, "failed to register typec switch\n");
-		return PTR_ERR(tusb->sw);
-	}
-
 	i2c_set_clientdata(client, tusb);
 
-	/* 默认将通道置为断开状态 */
-	tusb544_set_orientation(tusb->sw, TYPEC_ORIENTATION_NORMAL);
+	/* Until the Type-C port reports a cable */
+	tusb544_apply(tusb, TYPEC_ORIENTATION_NONE);
+
+	tusb->sw = typec_switch_register(dev, &sw_desc);
+	if (IS_ERR(tusb->sw)) {
+		typec_switch_put(tusb->typec_switch);
+		return dev_err_probe(dev, PTR_ERR(tusb->sw),
+				     "failed to register typec switch\n");
+	}
 
 	dev_info(dev, "TI TUSB544 Type-C switch driver probed\n");
 	return 0;
@@ -113,6 +129,7 @@ static void tusb544_remove(struct i2c_client *client)
 	struct tusb544 *tusb = i2c_get_clientdata(client);
 
 	typec_switch_unregister(tusb->sw);
+	typec_switch_put(tusb->typec_switch);
 }
 
 static const struct of_device_id tusb544_of_match[] = {
