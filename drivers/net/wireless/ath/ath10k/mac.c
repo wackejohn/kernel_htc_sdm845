@@ -3567,6 +3567,13 @@ static void ath10k_reg_notifier(struct wiphy *wiphy,
 
 	ath_reg_notifier_apply(wiphy, request, &ar->ath_common.regulatory);
 
+	/*
+	 * With REGULATORY_STRICT_REG (ath_regd_init()), cfg80211 sets the
+	 * channel flags from the regulatory domain alone, enabling channels
+	 * that the DT's ieee80211-freq-limit disabled: disable them again.
+	 */
+	wiphy_read_of_freq_limits(wiphy);
+
 	if (IS_ENABLED(CONFIG_ATH10K_DFS_CERTIFIED) && ar->dfs_detector) {
 		ath10k_dbg(ar, ATH10K_DBG_REGULATORY, "dfs region 0x%x\n",
 			   request->dfs_region);
