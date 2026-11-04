@@ -1067,6 +1067,13 @@
 	vdd-3.3-ch1-supply = <&vreg_l23a_3p3>;
 
 	qcom,snoc-host-cap-skip-quirk;
+
+	/*
+	 * 2.4 GHz only for now: the firmware cannot tune to any 5 GHz channel
+	 * (vdev start times out), so the 5 GHz half of every scan ran ~20 s
+	 * into a timeout, and Android dropped the 2.4 GHz results as stale.
+	 */
+	ieee80211-freq-limit = <2400000 2500000>;
 };
 
 &gmu {
