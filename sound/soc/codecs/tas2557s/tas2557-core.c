@@ -50,7 +50,8 @@
 #define	PPC_DRIVER_MTPLLSRC			0x00000400
 #define	PPC_DRIVER_CFGDEV_NONCRC	0x00000101
 
-#define TAS2557_CAL_NAME    "/data/tas2557_cal.bin"
+/* HTC read /data/tas2557_cal.bin; take it from the firmware path */
+#define TAS2557_CAL_NAME    "tas2557_cal.bin"
 
 
 static int tas2557_load_calibration(struct tas2557_priv *pTAS2557,
@@ -456,7 +457,7 @@ end:
 	return nResult;
 }
 
-int tas2557_update_VBstVolt(struct tas2557_priv *pTAS2557, enum channel chn)
+static int tas2557_update_VBstVolt(struct tas2557_priv *pTAS2557, enum channel chn)
 {
 	int nResult = 0;
 	int nVBstVoltSet = -1;
@@ -687,12 +688,11 @@ end:
 	return 0;
 }
 
-int tas2557_load_platdata(struct tas2557_priv *pTAS2557)
+static int tas2557_load_platdata(struct tas2557_priv *pTAS2557)
 {
 	int nResult = 0;
 
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioINT)
-		|| gpio_is_valid(pTAS2557->mnRightChlGpioINT)) {
+	if (pTAS2557->mnLeftChlIRQ || pTAS2557->mnRightChlIRQ) {
 		nResult = tas2557_configIRQ(pTAS2557);
 		if (nResult < 0)
 			goto end;
@@ -832,7 +832,7 @@ static void failsafe(struct tas2557_priv *pTAS2557)
 	pTAS2557->failsafe_retry = 0;
 }
 
-int tas2557_checkPLL(struct tas2557_priv *pTAS2557)
+static int tas2557_checkPLL(struct tas2557_priv *pTAS2557)
 {
 	int nResult = 0;
 /*
@@ -1475,7 +1475,7 @@ end:
 	return pData - pDataStart;
 }
 
-int fw_parse_calibration_data(struct tas2557_priv *pTAS2557,
+static int fw_parse_calibration_data(struct tas2557_priv *pTAS2557,
 	struct TFirmware *pFirmware, unsigned char *pData)
 {
 	unsigned char *pDataStart = pData;
@@ -2332,8 +2332,7 @@ void tas2557_clear_firmware(struct TFirmware *pFirmware)
 static int tas2557_load_calibration(struct tas2557_priv *pTAS2557,	char *pFileName)
 {
 	int nResult = 0;
-	int nFile;
-	mm_segment_t fs;
+	const struct firmware *pFW;
 	unsigned char pBuffer[1024];
 	int nSize = 0;
 /* HTC_AUD_START */
@@ -2351,30 +2350,28 @@ static int tas2557_load_calibration(struct tas2557_priv *pTAS2557,	char *pFileNa
 
 	dev_dbg(pTAS2557->dev, "%s:\n", __func__);
 
-	fs = get_fs();
-	set_fs(KERNEL_DS);
-	nFile = sys_open(pFileName, O_RDONLY, 0);
+	nResult = request_firmware_direct(&pFW, pFileName, pTAS2557->dev);
 
-	dev_info(pTAS2557->dev, "TAS2557 calibration file = %s, handle = %d\n",
-		pFileName, nFile);
+	dev_info(pTAS2557->dev, "TAS2557 calibration file = %s, result = %d\n",
+		pFileName, nResult);
 
-	if (nFile >= 0) {
-		nSize = sys_read(nFile, pBuffer, 1024);
-		sys_close(nFile);
+	if (!nResult) {
+		nSize = min_t(size_t, pFW->size, sizeof(pBuffer));
+		memcpy(pBuffer, pFW->data, nSize);
+		release_firmware(pFW);
 	} else {
 		dev_dbg(pTAS2557->dev, "TAS2557 cannot open calibration file: %s\n",
 			pFileName);
 /* HTC_AUD_START - use dts calibration data if file could not open */
 		if (p_data && p_size != 0) {
 			use_dts = true;
-			nSize = p_size;
+			nSize = min_t(int, p_size, sizeof(pBuffer));
 			pr_info("TAS2557 use cali_data from dts\n");
-			memcpy(pBuffer, p_data, 1024);
+			memcpy(pBuffer, p_data, nSize);
 		}
 /* HTC_AUD_END */
 	}
-
-	set_fs(fs);
+	nResult = 0;
 
 	if (!nSize)
 		return nResult;
@@ -2837,36 +2834,6 @@ int tas2557_parse_dt(struct device *dev, struct tas2557_priv *pTAS2557)
 	struct device_node *np = dev->of_node;
 	int rc = 0, ret = 0;
 	unsigned int value;
-
-/* HTC_AUD_START  */
-#if 0
-	pTAS2557->mnLeftChlGpioRst = of_get_named_gpio(np, "ti,reset-gpio-left", 0);
-#else
-	pTAS2557->mnLeftChlGpioRst = of_get_named_gpio(np, "ti,cdc-reset-gpio", 0);
-#endif
-/* HTC_AUD_END  */
-	if (!gpio_is_valid(pTAS2557->mnLeftChlGpioRst))
-		dev_err(pTAS2557->dev, "Looking up %s property in node %s failed %d\n",
-			"ti,reset-gpio-left", np->full_name, pTAS2557->mnLeftChlGpioRst);
-	else
-		dev_dbg(pTAS2557->dev, "%s, left reset gpio %d\n", __func__, pTAS2557->mnLeftChlGpioRst);
-
-	pTAS2557->mnRightChlGpioRst = of_get_named_gpio(np, "ti,reset-gpio-right", 0);
-	if (!gpio_is_valid(pTAS2557->mnRightChlGpioRst))
-		dev_err(pTAS2557->dev, "Looking up %s property in node %s failed %d\n",
-			"ti,reset-gpio-right", np->full_name, pTAS2557->mnRightChlGpioRst);
-	else
-		dev_dbg(pTAS2557->dev, "%s, right reset gpio %d\n", __func__, pTAS2557->mnRightChlGpioRst);
-
-	pTAS2557->mnLeftChlGpioINT = of_get_named_gpio(np, "ti,irq-gpio-left", 0);
-	if (!gpio_is_valid(pTAS2557->mnLeftChlGpioINT))
-		dev_err(pTAS2557->dev, "Looking up %s property in node %s failed %d\n",
-			"ti,irq-gpio-left", np->full_name, pTAS2557->mnLeftChlGpioINT);
-
-	pTAS2557->mnRightChlGpioINT = of_get_named_gpio(np, "ti,irq-gpio-right", 0);
-	if (!gpio_is_valid(pTAS2557->mnRightChlGpioINT))
-		dev_err(pTAS2557->dev, "Looking up %s property in node %s failed %d\n",
-			"ti,irq-gpio-right", np->full_name, pTAS2557->mnRightChlGpioINT);
 
 	rc = of_property_read_u32(np, "ti,left-channel", &value);
 	if (rc) {

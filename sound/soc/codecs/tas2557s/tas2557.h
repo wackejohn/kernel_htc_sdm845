@@ -451,12 +451,12 @@ enum echo_reference {
 
 struct tas2557_priv {
 	struct device *dev;
-	struct regmap *mpRegmap;
-	struct i2c_client *client;
+	/* the left device, which also takes broadcast writes, and the right */
+	struct regmap *mpLRegmap;
+	struct regmap *mpRRegmap;
 	int mnLPGID;
 	int mnRPGID;
-	int mnLeftChlGpioRst;
-	int mnRightChlGpioRst;
+	struct gpio_desc *mpGpioRst;
 	struct mutex dev_lock;
 	struct TFirmware *mpFirmware;
 	struct TFirmware *mpCalFirmware;
@@ -514,8 +514,6 @@ struct tas2557_priv {
 	int (*runtime_suspend)(struct tas2557_priv *pTAS2557);
 	int (*runtime_resume)(struct tas2557_priv *pTAS2557);
 
-	int mnLeftChlGpioINT;
-	int mnRightChlGpioINT;
 	struct delayed_work irq_work;
 	unsigned int mnLeftChlIRQ;
 	unsigned int mnRightChlIRQ;

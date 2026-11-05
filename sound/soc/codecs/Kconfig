@@ -2183,6 +2183,15 @@ config SND_SOC_TAS2552
 	tristate "Texas Instruments TAS2552 Mono Audio amplifier"
 	depends on I2C
 
+config SND_SOC_TAS2557_STEREO
+	tristate "Texas Instruments TAS2557 stereo smart amplifiers"
+	depends on I2C
+	select REGMAP_I2C
+	select CRC8
+	help
+	  Enable support for a pair of TAS2557 smart amplifiers running one
+	  firmware, as on the HTC U12+, with TI's driver as HTC shipped it.
+
 config SND_SOC_TAS2562
 	tristate "Texas Instruments TAS2562 Mono Audio amplifier"
 	depends on I2C

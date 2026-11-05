@@ -21,23 +21,18 @@
 
 #ifdef CONFIG_TAS2557_REGMAP_STEREO
 
-#define DEBUG
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/init.h>
 #include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/i2c.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/firmware.h>
 #include <linux/regmap.h>
 #include <linux/of.h>
-#include <linux/of_gpio.h>
 #include <linux/slab.h>
-#include <linux/syscalls.h>
-#include <linux/fcntl.h>
-#include <linux/uaccess.h>
 #include "tas2557.h"
 #include "tas2557-core.h"
 
@@ -49,16 +44,22 @@
 #include "tas2557-misc.h"
 #endif
 
-#define ENABLE_TILOAD
-#ifdef ENABLE_TILOAD
-#include "tiload.h"
-#endif
 /* HTC_AUD_START */
 #include <linux/interrupt.h>
 /* HTC_AUD_END */
 
 #define LOW_TEMPERATURE_GAIN 6
 #define LOW_TEMPERATURE_COUNTER 12
+
+/*
+* The right device has its own client; broadcast writes go to the left
+* device's address, which the right device also answers once set up for it.
+*/
+static struct regmap *tas2557_regmap(struct tas2557_priv *pTAS2557,
+	unsigned char addr)
+{
+	return addr == pTAS2557->mnRAddr ? pTAS2557->mpRRegmap : pTAS2557->mpLRegmap;
+}
 
 /*
 * tas2557_i2c_write_device : write single byte to device
@@ -72,8 +73,7 @@ static int tas2557_i2c_write_device(
 {
 	int ret = 0;
 
-	pTAS2557->client->addr = addr;
-	ret = regmap_write(pTAS2557->mpRegmap, reg, value);
+	ret = regmap_write(tas2557_regmap(pTAS2557, addr), reg, value);
 	if (ret < 0) {
 		dev_err(pTAS2557->dev, "%s[0x%x] Error, Reg=0x%x, value=0x%x, ret =%d\n",
 			__func__, addr, reg, value, ret);
@@ -104,8 +104,7 @@ static int tas2557_i2c_bulkwrite_device(
 {
 	int ret = 0;
 
-	pTAS2557->client->addr = addr;
-	ret = regmap_bulk_write(pTAS2557->mpRegmap, reg, pBuf, len);
+	ret = regmap_bulk_write(tas2557_regmap(pTAS2557, addr), reg, pBuf, len);
 	if (ret < 0) {
 		dev_err(pTAS2557->dev, "%s[0x%x] Error %d\n",
 			__func__, addr, ret);
@@ -138,8 +137,7 @@ static int tas2557_i2c_read_device(
 	int ret = 0;
 	unsigned int val = 0;
 
-	pTAS2557->client->addr = addr;
-	ret = regmap_read(pTAS2557->mpRegmap, reg, &val);
+	ret = regmap_read(tas2557_regmap(pTAS2557, addr), reg, &val);
 	if (ret < 0) {
 		dev_err(pTAS2557->dev, "%s[0x%x] Error %d\n",
 			__func__, addr, ret);
@@ -172,8 +170,7 @@ static int tas2557_i2c_bulkread_device(
 {
 	int ret = 0;
 
-	pTAS2557->client->addr = addr;
-	ret = regmap_bulk_read(pTAS2557->mpRegmap, reg, p_value, len);
+	ret = regmap_bulk_read(tas2557_regmap(pTAS2557, addr), reg, p_value, len);
 
 	if (ret < 0) {
 		dev_err(pTAS2557->dev, "%s[0x%x] Error %d\n",
@@ -202,8 +199,7 @@ static int tas2557_i2c_update_bits(
 {
 	int ret = 0;
 
-	pTAS2557->client->addr = addr;
-	ret = regmap_update_bits(pTAS2557->mpRegmap, reg, mask, value);
+	ret = regmap_update_bits(tas2557_regmap(pTAS2557, addr), reg, mask, value);
 
 	if (ret < 0) {
 		dev_err(pTAS2557->dev, "%s[0x%x] Error %d\n",
@@ -585,7 +581,7 @@ end:
 	return nResult;
 }
 
-void tas2557_clearIRQ(struct tas2557_priv *pTAS2557)
+static void tas2557_clearIRQ(struct tas2557_priv *pTAS2557)
 {
 	unsigned int nValue;
 	int nResult = 0;
@@ -599,7 +595,7 @@ void tas2557_clearIRQ(struct tas2557_priv *pTAS2557)
 		pTAS2557->read(pTAS2557, channel_right, TAS2557_FLAGS_2, &nValue);
 }
 
-void tas2557_enableIRQ(struct tas2557_priv *pTAS2557, enum channel chl, bool enable)
+static void tas2557_enableIRQ(struct tas2557_priv *pTAS2557, enum channel chl, bool enable)
 {
 	static bool bLeftChlEnable;
 	static bool bRightChlEnable;
@@ -611,7 +607,7 @@ void tas2557_enableIRQ(struct tas2557_priv *pTAS2557, enum channel chl, bool ena
 	if (enable) {
 		if (!pTAS2557->mbIRQEnable) {
 			if (chl & channel_left) {
-				if (gpio_is_valid(pTAS2557->mnLeftChlGpioINT)) {
+				if (pTAS2557->mnLeftChlIRQ) {
 					enable_irq(pTAS2557->mnLeftChlIRQ);
 					bLeftChlEnable = true;
 				} else
@@ -619,7 +615,7 @@ void tas2557_enableIRQ(struct tas2557_priv *pTAS2557, enum channel chl, bool ena
 			}
 
 			if (chl & channel_right) {
-				if (gpio_is_valid(pTAS2557->mnRightChlGpioINT)) {
+				if (pTAS2557->mnRightChlIRQ) {
 					if (pTAS2557->mnRightChlIRQ != pTAS2557->mnLeftChlIRQ) {
 						enable_irq(pTAS2557->mnRightChlIRQ);
 						bRightChlEnable = true;
@@ -639,13 +635,13 @@ void tas2557_enableIRQ(struct tas2557_priv *pTAS2557, enum channel chl, bool ena
 		}
 	} else {
 		if (pTAS2557->mbIRQEnable) {
-			if (gpio_is_valid(pTAS2557->mnLeftChlGpioINT)) {
+			if (pTAS2557->mnLeftChlIRQ) {
 				if (bLeftChlEnable) {
 					disable_irq_nosync(pTAS2557->mnLeftChlIRQ);
 					bLeftChlEnable = false;
 				}
 			}
-			if (gpio_is_valid(pTAS2557->mnRightChlGpioINT)) {
+			if (pTAS2557->mnRightChlIRQ) {
 				if (bRightChlEnable) {
 					disable_irq_nosync(pTAS2557->mnRightChlIRQ);
 					bRightChlEnable = false;
@@ -663,18 +659,11 @@ static void tas2557_hw_reset(struct tas2557_priv *pTAS2557)
 {
 	dev_dbg(pTAS2557->dev, "%s\n", __func__);
 
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioRst)) {
-		gpio_direction_output(pTAS2557->mnLeftChlGpioRst, 0);
+	/* One reset line for both devices */
+	if (pTAS2557->mpGpioRst) {
+		gpiod_set_value_cansleep(pTAS2557->mpGpioRst, 1);
 		msleep(5);
-		gpio_direction_output(pTAS2557->mnLeftChlGpioRst, 1);
-		msleep(2);
-	}
-
-	if (gpio_is_valid(pTAS2557->mnRightChlGpioRst)
-		&& (pTAS2557->mnLeftChlGpioRst != pTAS2557->mnRightChlGpioRst)) {
-		gpio_direction_output(pTAS2557->mnRightChlGpioRst, 0);
-		msleep(5);
-		gpio_direction_output(pTAS2557->mnRightChlGpioRst, 1);
+		gpiod_set_value_cansleep(pTAS2557->mpGpioRst, 0);
 		msleep(2);
 	}
 
@@ -1110,10 +1099,11 @@ static const struct regmap_config tas2557_i2c_regmap = {
 * platform dependent
 * should implement hardware reset functionality
 */
-static int tas2557_i2c_probe(struct i2c_client *pClient,
-	const struct i2c_device_id *pID)
+static int tas2557_i2c_probe(struct i2c_client *pClient)
 {
 	struct tas2557_priv *pTAS2557;
+	struct i2c_client *pRClient;
+	struct gpio_desc *pGpioINT;
 	int nResult = 0;
 	unsigned int nValue = 0;
 
@@ -1125,43 +1115,54 @@ static int tas2557_i2c_probe(struct i2c_client *pClient,
 		goto err;
 	}
 
-	pTAS2557->client = pClient;
 	pTAS2557->dev = &pClient->dev;
 	i2c_set_clientdata(pClient, pTAS2557);
 	dev_set_drvdata(&pClient->dev, pTAS2557);
 
-	pTAS2557->mpRegmap = devm_regmap_init_i2c(pClient, &tas2557_i2c_regmap);
-	if (IS_ERR(pTAS2557->mpRegmap)) {
-		nResult = PTR_ERR(pTAS2557->mpRegmap);
+	if (pClient->dev.of_node) {
+		nResult = tas2557_parse_dt(&pClient->dev, pTAS2557);
+		if (nResult < 0)
+			goto err;
+	}
+
+	if (pClient->addr != pTAS2557->mnLAddr) {
+		dev_err(&pClient->dev, "the node is the left device, 0x%x\n",
+			pTAS2557->mnLAddr);
+		nResult = -EINVAL;
+		goto err;
+	}
+
+	pTAS2557->mpLRegmap = devm_regmap_init_i2c(pClient, &tas2557_i2c_regmap);
+	if (IS_ERR(pTAS2557->mpLRegmap)) {
+		nResult = PTR_ERR(pTAS2557->mpLRegmap);
 		dev_err(&pClient->dev, "Failed to allocate register map: %d\n",
 			nResult);
 		goto err;
 	}
 
-	if (pClient->dev.of_node)
-		tas2557_parse_dt(&pClient->dev, pTAS2557);
-
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioRst)) {
-		nResult = gpio_request(pTAS2557->mnLeftChlGpioRst, "TAS2557-RESET-Left");
-		if (nResult < 0) {
-			dev_err(pTAS2557->dev, "%s: GPIO %d request error\n",
-				__func__, pTAS2557->mnLeftChlGpioRst);
-			goto err;
-		}
+	pRClient = devm_i2c_new_dummy_device(&pClient->dev, pClient->adapter,
+		pTAS2557->mnRAddr);
+	if (IS_ERR(pRClient)) {
+		nResult = PTR_ERR(pRClient);
+		goto err;
 	}
 
-	if (gpio_is_valid(pTAS2557->mnRightChlGpioRst)
-		&& (pTAS2557->mnLeftChlGpioRst != pTAS2557->mnRightChlGpioRst)) {
-		nResult = gpio_request(pTAS2557->mnRightChlGpioRst, "TAS2557-RESET-Right");
-		if (nResult < 0) {
-			dev_err(pTAS2557->dev, "%s: GPIO %d request error\n",
-				__func__, pTAS2557->mnRightChlGpioRst);
-			goto err;
-		}
+	pTAS2557->mpRRegmap = devm_regmap_init_i2c(pRClient, &tas2557_i2c_regmap);
+	if (IS_ERR(pTAS2557->mpRRegmap)) {
+		nResult = PTR_ERR(pTAS2557->mpRRegmap);
+		dev_err(&pClient->dev, "Failed to allocate register map: %d\n",
+			nResult);
+		goto err;
 	}
 
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioRst)
-		|| gpio_is_valid(pTAS2557->mnRightChlGpioRst))
+	pTAS2557->mpGpioRst = devm_gpiod_get_optional(&pClient->dev, "reset",
+		GPIOD_OUT_LOW);
+	if (IS_ERR(pTAS2557->mpGpioRst)) {
+		nResult = PTR_ERR(pTAS2557->mpGpioRst);
+		goto err;
+	}
+
+	if (pTAS2557->mpGpioRst)
 		tas2557_hw_reset(pTAS2557);
 
 /* HTC_AUD_START */
@@ -1213,59 +1214,51 @@ static int tas2557_i2c_probe(struct i2c_client *pClient,
 		goto err;
 	}
 
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioINT)) {
-		nResult = gpio_request(pTAS2557->mnLeftChlGpioINT, "TAS2557-LeftCHL-IRQ");
-		if (nResult < 0) {
-			dev_err(pTAS2557->dev,
-				"%s: GPIO %d request INT error\n",
-				__func__, pTAS2557->mnLeftChlGpioINT);
-			goto err;
-		}
+	INIT_DELAYED_WORK(&pTAS2557->irq_work, irq_work_routine);
 
-		gpio_direction_input(pTAS2557->mnLeftChlGpioINT);
-		pTAS2557->mnLeftChlIRQ = gpio_to_irq(pTAS2557->mnLeftChlGpioINT);
+	/* Enabled only while the amplifiers play (tas2557_enableIRQ) */
+	pGpioINT = devm_gpiod_get_index_optional(&pClient->dev, "irq", 0, GPIOD_IN);
+	if (IS_ERR(pGpioINT)) {
+		nResult = PTR_ERR(pGpioINT);
+		goto err;
+	}
+	if (pGpioINT) {
+		nResult = gpiod_to_irq(pGpioINT);
+		if (nResult < 0)
+			goto err;
+		pTAS2557->mnLeftChlIRQ = nResult;
 		dev_dbg(pTAS2557->dev, "irq = %d\n", pTAS2557->mnLeftChlIRQ);
-		nResult = request_threaded_irq(pTAS2557->mnLeftChlIRQ, tas2557_irq_handler,
-				NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+		nResult = devm_request_threaded_irq(pTAS2557->dev, pTAS2557->mnLeftChlIRQ, tas2557_irq_handler,
+				NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 				pClient->name, pTAS2557);
 		if (nResult < 0) {
 			dev_err(pTAS2557->dev,
 				"request_irq failed, %d\n", nResult);
 			goto err;
 		}
-		disable_irq_nosync(pTAS2557->mnLeftChlIRQ);
 	}
 
-	if (gpio_is_valid(pTAS2557->mnRightChlGpioINT)) {
-		if (pTAS2557->mnLeftChlGpioINT != pTAS2557->mnRightChlGpioINT) {
-			nResult = gpio_request(pTAS2557->mnRightChlGpioINT, "TAS2557-RightCHL-IRQ");
-			if (nResult < 0) {
-				dev_err(pTAS2557->dev,
-					"%s: GPIO %d request INT error\n",
-					__func__, pTAS2557->mnRightChlGpioINT);
-				goto err;
-			}
-
-			gpio_direction_input(pTAS2557->mnRightChlGpioINT);
-			pTAS2557->mnRightChlIRQ = gpio_to_irq(pTAS2557->mnRightChlGpioINT);
-			dev_dbg(pTAS2557->dev, "irq = %d\n", pTAS2557->mnRightChlIRQ);
-			nResult = request_threaded_irq(pTAS2557->mnRightChlIRQ, tas2557_irq_handler,
-					NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
-					pClient->name, pTAS2557);
-			if (nResult < 0) {
-				dev_err(pTAS2557->dev,
-					"request_irq failed, %d\n", nResult);
-				goto err;
-			}
-			disable_irq_nosync(pTAS2557->mnRightChlIRQ);
-		} else
-			pTAS2557->mnRightChlIRQ = pTAS2557->mnLeftChlIRQ;
+	pGpioINT = devm_gpiod_get_index_optional(&pClient->dev, "irq", 1, GPIOD_IN);
+	if (IS_ERR(pGpioINT)) {
+		nResult = PTR_ERR(pGpioINT);
+		goto err;
+	}
+	if (pGpioINT) {
+		nResult = gpiod_to_irq(pGpioINT);
+		if (nResult < 0)
+			goto err;
+		pTAS2557->mnRightChlIRQ = nResult;
+		dev_dbg(pTAS2557->dev, "irq = %d\n", pTAS2557->mnRightChlIRQ);
+		nResult = devm_request_threaded_irq(pTAS2557->dev, pTAS2557->mnRightChlIRQ, tas2557_irq_handler,
+				NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				pClient->name, pTAS2557);
+		if (nResult < 0) {
+			dev_err(pTAS2557->dev,
+				"request_irq failed, %d\n", nResult);
+			goto err;
+		}
 	}
 
-	if (gpio_is_valid(pTAS2557->mnLeftChlGpioINT)
-		|| gpio_is_valid(pTAS2557->mnRightChlGpioINT)) {
-		INIT_DELAYED_WORK(&pTAS2557->irq_work, irq_work_routine);
-	}
 
 	pTAS2557->mpFirmware = devm_kzalloc(&pClient->dev, sizeof(struct TFirmware), GFP_KERNEL);
 	if (!pTAS2557->mpFirmware) {
@@ -1289,12 +1282,9 @@ static int tas2557_i2c_probe(struct i2c_client *pClient,
 	tas2557_register_misc(pTAS2557);
 #endif
 
-#ifdef ENABLE_TILOAD
-	tiload_driver_init(pTAS2557);
-#endif
 
-	hrtimer_init(&pTAS2557->mtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	pTAS2557->mtimer.function = temperature_timer_func;
+	hrtimer_setup(&pTAS2557->mtimer, temperature_timer_func, CLOCK_MONOTONIC,
+		HRTIMER_MODE_REL);
 	INIT_WORK(&pTAS2557->mtimerwork, timer_work_routine);
 
 /* HTC_AUD_START */
@@ -1324,7 +1314,7 @@ err:
 	return nResult;
 }
 
-static int tas2557_i2c_remove(struct i2c_client *pClient)
+static void tas2557_i2c_remove(struct i2c_client *pClient)
 {
 	struct tas2557_priv *pTAS2557 = i2c_get_clientdata(pClient);
 
@@ -1340,8 +1330,10 @@ static int tas2557_i2c_remove(struct i2c_client *pClient)
 	mutex_destroy(&pTAS2557->file_lock);
 #endif
 
+	hrtimer_cancel(&pTAS2557->mtimer);
+	cancel_work_sync(&pTAS2557->mtimerwork);
+	cancel_delayed_work_sync(&pTAS2557->irq_work);
 	mutex_destroy(&pTAS2557->dev_lock);
-	return 0;
 }
 
 static const struct i2c_device_id tas2557_i2c_id[] = {
@@ -1363,7 +1355,6 @@ MODULE_DEVICE_TABLE(of, tas2557_of_match);
 static struct i2c_driver tas2557_i2c_driver = {
 	.driver = {
 			.name = "tas2557s",
-			.owner = THIS_MODULE,
 #if defined(CONFIG_OF)
 			.of_match_table = of_match_ptr(tas2557_of_match),
 #endif
