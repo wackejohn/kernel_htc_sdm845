@@ -68,6 +68,18 @@ enum smb_generation {
 #define FAST_CHARGE_CURRENT_SETTING_MASK		GENMASK(7, 0)
 
 #define FLOAT_VOLTAGE_CFG				0x70
+
+#define JEITA_EN_CFG					0x90
+#define JEITA_EN_FVCOMP_IN_CV_BIT			BIT(5)
+#define JEITA_EN_HARDLIMIT_BIT				BIT(4)
+#define JEITA_EN_HOT_SL_FCV_BIT				BIT(3)
+#define JEITA_EN_COLD_SL_FCV_BIT			BIT(2)
+#define JEITA_EN_HOT_SL_CCC_BIT				BIT(1)
+#define JEITA_EN_COLD_SL_CCC_BIT			BIT(0)
+
+#define JEITA_FVCOMP_CFG				0x91
+/* Float voltage drop in the soft hot range, in 7.5 mV steps */
+#define JEITA_FVCOMP_MINUS_472P5MV			0x3f
 #define FLOAT_VOLTAGE_SETTING_MASK			GENMASK(7, 0)
 
 #define SMB2_FG_UPDATE_CFG_2_SEL			0x7D
@@ -92,6 +104,9 @@ enum smb_generation {
 #define CDP_CHARGER_BIT					BIT(2)
 #define OCP_CHARGER_BIT					BIT(1)
 #define SDP_CHARGER_BIT					BIT(0)
+
+#define USBIN_INT_RT_STS				0x310
+#define USBIN_PLUGIN_RT_STS_BIT				BIT(4)
 
 #define USBIN_CMD_IL					0x340
 #define USBIN_SUSPEND_BIT				BIT(0)
@@ -286,7 +301,10 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -302,6 +320,20 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 
 	*val = (stat & P_PATH_USE_USBIN_BIT) &&
 	       (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
+	return 0;
+}
+
+/* A cable is in, even with the input suspended */
+static int smb_get_prop_usb_present(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + USBIN_INT_RT_STS, &stat);
+	if (rc < 0)
+		return rc;
+
+	*val = !!(stat & USBIN_PLUGIN_RT_STS_BIT);
 	return 0;
 }
 
@@ -467,6 +499,30 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+static int smb_get_fast_charge_current(struct smb_chip *chip, int *val)
+{
+	unsigned int raw;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+			 &raw);
+	if (rc < 0)
+		return rc;
+
+	*val = raw * CURRENT_SCALE_FACTOR;
+	return 0;
+}
+
+/* The fast charge current, within what the battery takes */
+static int smb_set_fast_charge_current(struct smb_chip *chip, int val)
+{
+	val = clamp(val, 0, chip->batt_info->constant_charge_current_max_ua);
+
+	return regmap_write(chip->regmap,
+			    chip->base + FAST_CHARGE_CURRENT_CFG,
+			    val / CURRENT_SCALE_FACTOR);
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -512,7 +568,7 @@ static void smb_status_change_work(struct work_struct *work)
 			dev_dbg(chip->dev, "QC adapter\n");
 			break;
 		}
-		current_ua = chip->batt_info->constant_charge_current_max_ua;
+		current_ua = DCP_CURRENT_UA;
 		if (chip->gen == SMB2 && chip->hvdcp_tries < HVDCP_DETECT_TRIES) {
 			chip->hvdcp_tries++;
 			schedule_delayed_work(&chip->status_change_work,
@@ -662,12 +718,19 @@ static int smb_get_property(struct power_supply *psy,
 		return ret;
 	case POWER_SUPPLY_PROP_ONLINE:
 		return smb_get_prop_usb_online(chip, &val->intval);
+	case POWER_SUPPLY_PROP_PRESENT:
+		return smb_get_prop_usb_present(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
 		return smb_get_prop_status(chip, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		return smb_apsd_get_charger_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		return smb_get_fast_charge_current(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		val->intval = chip->batt_info->constant_charge_current_max_ua;
+		return 0;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -686,6 +749,8 @@ static int smb_set_property(struct power_supply *psy,
 					  USBIN_SUSPEND_BIT, !val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb_set_current_limit(chip, val->intval);
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		return smb_set_fast_charge_current(chip, val->intval);
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -698,6 +763,7 @@ static int smb_property_is_writable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		return 1;
 	default:
 		return 0;
@@ -893,6 +959,19 @@ static const struct smb_init_register smb2_init_seq[] = {
 		  HVDCP_EN_BIT,
 	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
 		 HVDCP_EN_BIT },
+	/*
+	 * Hardware JEITA as HTC set it up: stop charging outside the hard
+	 * limits and lower the float voltage when warm. The charge current
+	 * for each temperature is left to software (htc-battery).
+	 */
+	{ .addr = JEITA_EN_CFG,
+	  .mask = JEITA_EN_FVCOMP_IN_CV_BIT | JEITA_EN_HARDLIMIT_BIT |
+		  JEITA_EN_HOT_SL_FCV_BIT | JEITA_EN_COLD_SL_FCV_BIT |
+		  JEITA_EN_HOT_SL_CCC_BIT | JEITA_EN_COLD_SL_CCC_BIT,
+	  .val = JEITA_EN_FVCOMP_IN_CV_BIT | JEITA_EN_HARDLIMIT_BIT |
+		 JEITA_EN_HOT_SL_FCV_BIT },
+	{ .addr = JEITA_FVCOMP_CFG, .mask = 0xff,
+	  .val = JEITA_FVCOMP_MINUS_472P5MV },
 	/* Enable charging */
 	{ .addr = CHARGING_ENABLE_CMD,
 	  .mask = CHARGING_ENABLE_CMD_BIT,
