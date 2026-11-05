@@ -35,10 +35,18 @@
 		voltage-min-design-microvolt = <3600000>;
 		voltage-max-design-microvolt = <4400000>;
 
-		/* 补充标准主线所支持的温度与热敏参数（防止充电驱动因找不到温度保护而拒绝初始化） */
 		term-voltage-microvolt = <4400000>;
 		precharge-current-microamp = <300000>;
 		charge-term-current-microamp = <150000>;
+
+		/*
+		 * As in HTC's sdm845-htc_sdm845-batt.dtsi: the most the battery
+		 * takes (htc,fastchg-current-ma), and the JEITA thresholds
+		 * (qcom,fg-jeita-thresholds = <0 10 45 55>).
+		 */
+		constant-charge-current-max-microamp = <3400000>;
+		operating-range-celsius = <0 55>;
+		alert-celsius = <10 45>;
 	};
 
 	chosen {
@@ -1262,6 +1270,15 @@
 };
 
 / {
+	/* HTC's charging policy, on top of the charger and the fuel gauge */
+	htc-battery {
+		compatible = "htc,ime-battery";
+		htc,charger = <&pmi8998_charger>;
+		htc,fuel-gauge = <&pmi8998_fg>;
+		htc,usb-conn-thermal-zone = "usb-conn-thermal";
+		backlight = <&backlight>;
+	};
+
 	usb_conn_therm: thermal-sensor-usb-conn {
 		compatible = "generic-adc-thermal";
 		#thermal-sensor-cells = <0>;
