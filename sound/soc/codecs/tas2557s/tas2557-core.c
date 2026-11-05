@@ -2500,6 +2500,17 @@ static bool tas2557_find_Tmax_in_configuration(struct tas2557_priv *pTAS2557,
 	return bFound;
 }
 
+void tas2557_fw_retry_work(struct work_struct *work)
+{
+	struct tas2557_priv *pTAS2557 = container_of(work, struct tas2557_priv,
+		mFwWork.work);
+
+	request_firmware_nowait(THIS_MODULE, 1,
+		pTAS2557->mnLPGID == TAS2557_PG_VERSION_2P1 ?
+			TAS2557_PG21_FW_NAME : TAS2557_FW_NAME,
+		pTAS2557->dev, GFP_KERNEL, pTAS2557, tas2557_fw_ready);
+}
+
 void tas2557_fw_ready(const struct firmware *pFW, void *pContext)
 {
 	struct tas2557_priv *pTAS2557 = (struct tas2557_priv *) pContext;
@@ -2519,6 +2530,11 @@ void tas2557_fw_ready(const struct firmware *pFW, void *pContext)
 	dev_info(pTAS2557->dev, "%s:\n", __func__);
 
 	if (unlikely(!pFW) || unlikely(!pFW->data)) {
+		/* Probably not mounted yet; try again for a minute */
+		if (pTAS2557->mnFwRetries++ < TAS2557_FW_RETRIES) {
+			schedule_delayed_work(&pTAS2557->mFwWork, HZ);
+			goto end;
+		}
 		dev_err(pTAS2557->dev, "%s firmware is not loaded.\n",
 			TAS2557_FW_NAME);
 		goto end;

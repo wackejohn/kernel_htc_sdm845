@@ -1285,6 +1285,7 @@ static int tas2557_i2c_probe(struct i2c_client *pClient)
 
 	hrtimer_setup(&pTAS2557->mtimer, temperature_timer_func, CLOCK_MONOTONIC,
 		HRTIMER_MODE_REL);
+	INIT_DELAYED_WORK(&pTAS2557->mFwWork, tas2557_fw_retry_work);
 	INIT_WORK(&pTAS2557->mtimerwork, timer_work_routine);
 
 /* HTC_AUD_START */
@@ -1333,6 +1334,7 @@ static void tas2557_i2c_remove(struct i2c_client *pClient)
 	hrtimer_cancel(&pTAS2557->mtimer);
 	cancel_work_sync(&pTAS2557->mtimerwork);
 	cancel_delayed_work_sync(&pTAS2557->irq_work);
+	cancel_delayed_work_sync(&pTAS2557->mFwWork);
 	mutex_destroy(&pTAS2557->dev_lock);
 }
 

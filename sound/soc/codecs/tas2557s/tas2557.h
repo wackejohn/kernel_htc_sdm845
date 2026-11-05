@@ -299,6 +299,7 @@
 
 /* HTC_AUD_START */
 #define TAS2557_PG21_FW_NAME     "tas2557s_uCDSP_PG21.bin"
+#define TAS2557_FW_RETRIES	60
 /* HTC_AUD_END */
 
 #define TAS2557_BROADCAST_ADDR	0x4c
@@ -542,6 +543,10 @@ struct tas2557_priv {
 	unsigned int mnDieTvReadCounter;
 	struct hrtimer mtimer;
 	struct work_struct mtimerwork;
+
+	/* built in, the driver probes before /vendor/firmware is mounted */
+	struct delayed_work mFwWork;
+	int mnFwRetries;
 
 	/* device is working, but system is suspended */
 	bool mbRuntimeSuspend;
