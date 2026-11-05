@@ -12,10 +12,13 @@
 #include <linux/mutex.h>
 #include <linux/of_clk.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/usb/typec_altmode.h>
+#include <linux/usb/typec_mux.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -554,6 +557,11 @@ struct wcd934x_codec {
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
+	/* Headset on the USB-C connector, behind an analog audio switch */
+	bool typec_analog_mux;
+	unsigned long typec_mode;
+	enum typec_orientation typec_orientation;
+	struct typec_switch *typec_switch;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -5791,6 +5799,128 @@ static void wcd934x_put_device_action(void *data)
 	put_device(dev);
 }
 
+#if IS_ENABLED(CONFIG_TYPEC)
+/* The orientation, which says whether mic and ground are swapped */
+static int wcd934x_typec_switch_set(struct typec_switch_dev *sw,
+				    enum typec_orientation orientation)
+{
+	struct wcd934x_codec *wcd = typec_switch_get_drvdata(sw);
+
+	wcd->typec_orientation = orientation;
+
+	return 0;
+}
+
+static int wcd934x_typec_mux_set(struct typec_mux_dev *mux,
+				 struct typec_mux_state *state)
+{
+	struct wcd934x_codec *wcd = typec_mux_get_drvdata(mux);
+	unsigned long previous_mode = wcd->typec_mode;
+
+	if (!wcd->mbhc)
+		return -EINVAL;
+
+	if (wcd->typec_mode != state->mode) {
+		wcd->typec_mode = state->mode;
+
+		if (wcd->typec_mode == TYPEC_MODE_AUDIO)
+			return wcd_mbhc_typec_report_plug(wcd->mbhc);
+		else if (previous_mode == TYPEC_MODE_AUDIO)
+			return wcd_mbhc_typec_report_unplug(wcd->mbhc);
+	}
+
+	return 0;
+}
+
+/* Swap mic and ground through the analog audio switch */
+static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	if (!wcd->typec_switch) {
+		struct typec_switch *sw = fwnode_typec_switch_get(dev_fwnode(wcd->dev->parent));
+
+		if (IS_ERR_OR_NULL(sw))
+			return false;
+		wcd->typec_switch = sw;
+	}
+
+	typec_switch_set(wcd->typec_switch,
+			 wcd->typec_orientation == TYPEC_ORIENTATION_REVERSE ?
+				TYPEC_ORIENTATION_NORMAL : TYPEC_ORIENTATION_REVERSE);
+
+	return true;
+}
+
+static void wcd934x_typec_mux_unregister(void *data)
+{
+	typec_mux_unregister(data);
+}
+
+static void wcd934x_typec_switch_unregister(void *data)
+{
+	typec_switch_unregister(data);
+}
+
+static void wcd934x_typec_switch_put(void *data)
+{
+	struct wcd934x_codec *wcd = data;
+
+	typec_switch_put(wcd->typec_switch);
+}
+
+/*
+ * With the headset lines behind an analog audio switch (a port linked to
+ * it), take plug and orientation events from the Type-C port instead of the
+ * jack detection pin.
+ */
+static int wcd934x_add_typec(struct wcd934x_codec *wcd)
+{
+	struct device *dev = wcd->dev;
+	struct typec_mux_desc mux_desc = {
+		.drvdata = wcd,
+		.fwnode = dev_fwnode(dev->parent),
+		.set = wcd934x_typec_mux_set,
+	};
+	struct typec_switch_desc sw_desc = {
+		.drvdata = wcd,
+		.fwnode = dev_fwnode(dev->parent),
+		.set = wcd934x_typec_switch_set,
+	};
+	struct typec_mux_dev *typec_mux;
+	struct typec_switch_dev *typec_sw;
+	int ret;
+
+	if (!wcd->typec_analog_mux)
+		return 0;
+
+	typec_mux = typec_mux_register(dev, &mux_desc);
+	if (IS_ERR(typec_mux))
+		return dev_err_probe(dev, PTR_ERR(typec_mux),
+				     "failed to register typec mux\n");
+
+	ret = devm_add_action_or_reset(dev, wcd934x_typec_mux_unregister, typec_mux);
+	if (ret)
+		return ret;
+
+	typec_sw = typec_switch_register(dev, &sw_desc);
+	if (IS_ERR(typec_sw))
+		return dev_err_probe(dev, PTR_ERR(typec_sw),
+				     "failed to register typec switch\n");
+
+	ret = devm_add_action_or_reset(dev, wcd934x_typec_switch_unregister, typec_sw);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, wcd934x_typec_switch_put, wcd);
+}
+#else
+static int wcd934x_add_typec(struct wcd934x_codec *wcd)
+{
+	return 0;
+}
+#endif /* CONFIG_TYPEC */
+
 static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 {
 	struct device *dev = &wcd->sdev->dev;
@@ -5828,6 +5958,14 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	cfg->hph_thr = 50;
 
 	wcd_dt_parse_mbhc_data(dev, cfg);
+
+#if IS_ENABLED(CONFIG_TYPEC)
+	if (of_graph_is_present(dev->of_node)) {
+		wcd->typec_analog_mux = true;
+		cfg->typec_analog_mux = true;
+		cfg->swap_gnd_mic = wcd934x_swap_gnd_mic;
+	}
+#endif
 
 	return 0;
 }
@@ -5880,6 +6018,10 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 
 	wcd934x_register_mclk_output(wcd);
 	platform_set_drvdata(pdev, wcd);
+
+	ret = wcd934x_add_typec(wcd);
+	if (ret)
+		return ret;
 
 	return devm_snd_soc_register_component(dev, &wcd934x_component_drv,
 					       wcd934x_slim_dais,

@@ -2464,6 +2464,7 @@ config SND_SOC_WCD934X
 	depends on COMMON_CLK
 	depends on SLIMBUS
 	depends on SOUNDWIRE || !SOUNDWIRE
+	depends on TYPEC || !TYPEC
 	select REGMAP_IRQ
 	select REGMAP_SLIMBUS
 	select SND_SOC_WCD_CLASSH
