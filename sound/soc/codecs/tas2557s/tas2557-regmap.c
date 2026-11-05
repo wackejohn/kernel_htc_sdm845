@@ -1229,7 +1229,7 @@ static int tas2557_i2c_probe(struct i2c_client *pClient)
 		pTAS2557->mnLeftChlIRQ = nResult;
 		dev_dbg(pTAS2557->dev, "irq = %d\n", pTAS2557->mnLeftChlIRQ);
 		nResult = devm_request_threaded_irq(pTAS2557->dev, pTAS2557->mnLeftChlIRQ, tas2557_irq_handler,
-				NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				NULL, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
 				pClient->name, pTAS2557);
 		if (nResult < 0) {
 			dev_err(pTAS2557->dev,
@@ -1250,7 +1250,7 @@ static int tas2557_i2c_probe(struct i2c_client *pClient)
 		pTAS2557->mnRightChlIRQ = nResult;
 		dev_dbg(pTAS2557->dev, "irq = %d\n", pTAS2557->mnRightChlIRQ);
 		nResult = devm_request_threaded_irq(pTAS2557->dev, pTAS2557->mnRightChlIRQ, tas2557_irq_handler,
-				NULL, IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				NULL, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
 				pClient->name, pTAS2557);
 		if (nResult < 0) {
 			dev_err(pTAS2557->dev,
