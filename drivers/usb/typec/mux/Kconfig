@@ -12,6 +12,16 @@ config TYPEC_MUX_FSA4480
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named fsa4480.
 
+config TYPEC_MUX_FSA4476
+	tristate "ON Semi FSA4476 Analog Audio Switch driver"
+	depends on GPIOLIB
+	help
+	  Driver for the ON Semiconductor FSA4476 Analog Audio Switch, which
+	  routes the USB 2.0 lines of a Type-C connector either to the USB PHY
+	  or, for an analog audio accessory, to the codec. It is controlled
+	  through GPIOs.
+	  If compiled as a module, the module will be named fsa4476.
+
 config TYPEC_MUX_GPIO_SBU
 	tristate "Generic GPIO based SBU mux for USB Type-C applications"
 	help
