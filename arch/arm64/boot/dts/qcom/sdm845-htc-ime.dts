@@ -485,6 +485,14 @@
 
 
 &pm8005_gpios {
+	aud_3v3_en_default: aud-3v3-en-default-state {
+		pins = "gpio1";
+		function = "normal";
+		bias-disable;
+		output-high;
+		power-source = <0>;
+	};
+
 	ts_swi_pwr_default: ts-swi-pwr-default-state {
 		pins = "gpio2";
 		function = "normal";
@@ -536,6 +544,15 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	/* miclr_flip_en and miclr_dgnd_sw_en, with the FSA4476 */
+	usbc_audio_sw_default: usbc-audio-sw-default-state {
+		pins = "gpio7", "gpio104";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
 	};
 
 	qup_uart9_sleep: qup-uart9-sleep-state {
@@ -739,6 +756,14 @@
 				reg = <1>;
 				pmi8998_ss_out: endpoint {
 					remote-endpoint = <&tusb_in>;
+				};
+			};
+
+			/* Analog audio through the FSA4476 */
+			port@2 {
+				reg = <2>;
+				pmi8998_sbu: endpoint {
+					remote-endpoint = <&fsa4476_sbu>;
 				};
 			};
 		};
@@ -1014,8 +1039,6 @@
 /* 核心控制器与物理层配置 */
 &usb_1 {
 	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&fsa4476_default>;
 };
 
 /*
@@ -1307,6 +1330,43 @@
 };
 
 / {
+	/*
+	 * USB-C analog headset, as in HTC's sdm845-audio-ime.dtsi: the FSA4476
+	 * (ENN, EN1 for audio and EN2 to swap mic and ground) with HTC's two
+	 * board switches, and the 3.3 V audio supply (aud_3v3_en), always on.
+	 */
+	audio-switch {
+		compatible = "fcs,fsa4476";
+		enable-gpios = <&pm8998_gpios 10 GPIO_ACTIVE_LOW>;
+		audio-gpios = <&pm8998_gpios 6 GPIO_ACTIVE_HIGH>;
+		swap-gpios = <&pm8998_gpios 7 GPIO_ACTIVE_HIGH>;
+		htc,mic-flip-gpios = <&tlmm 7 GPIO_ACTIVE_HIGH>;
+		htc,gnd-switch-gpios = <&tlmm 104 GPIO_ACTIVE_HIGH>;
+		mode-switch;
+		orientation-switch;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fsa4476_default &usbc_audio_sw_default &aud_3v3_en_default>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				fsa4476_sbu: endpoint {
+					remote-endpoint = <&pmi8998_sbu>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				fsa4476_codec: endpoint {
+					remote-endpoint = <&wcd9340_usbc>;
+				};
+			};
+		};
+	};
+
 	/* HTC's charging policy, on top of the charger and the fuel gauge */
 	htc-battery {
 		compatible = "htc,ime-battery";
@@ -1497,9 +1557,18 @@
 
 &wcd9340 {
 	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+	/* The headset lines come through the FSA4476 */
+	mode-switch;
+	orientation-switch;
 	vdd-buck-supply = <&vreg_s4a_1p8>;
 	vdd-buck-sido-supply = <&vreg_s4a_1p8>;
 	vdd-tx-supply = <&vreg_s4a_1p8>;
 	vdd-rx-supply = <&vreg_s4a_1p8>;
 	vdd-io-supply = <&vreg_s4a_1p8>;
+
+	port {
+		wcd9340_usbc: endpoint {
+			remote-endpoint = <&fsa4476_codec>;
+		};
+	};
 };
