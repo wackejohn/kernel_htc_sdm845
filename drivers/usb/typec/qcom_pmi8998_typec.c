@@ -34,6 +34,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/usb/role.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/typec_altmode.h>
 
 #define TYPE_C_STATUS_1_REG			0x0b
 #define   UFP_TYPEC_RDSTD				BIT(7)
@@ -41,6 +42,7 @@
 #define   UFP_TYPEC_RD3P0				BIT(5)
 
 #define TYPE_C_STATUS_2_REG			0x0c
+#define   DFP_TYPEC_MASK				GENMASK(3, 0)
 #define   DFP_RD_OPEN					BIT(3)
 #define   DFP_RD_RA_VCONN				BIT(2)
 #define   DFP_RD_RD					BIT(1)
@@ -68,6 +70,7 @@ struct pmi8998_typec {
 	struct regulator	*vbus;
 	bool			vbus_enabled;
 	enum usb_role		role;
+	bool			audio;
 	struct typec_port	*port;
 	struct typec_capability	cap;
 };
@@ -84,9 +87,10 @@ static enum usb_role pmi8998_typec_decode(unsigned int status)
 
 static int pmi8998_typec_apply(struct pmi8998_typec *typec)
 {
-	unsigned int status;
+	unsigned int status, dfp_status;
 	enum usb_role role;
 	enum typec_orientation orientation;
+	bool audio;
 	int ret;
 
 	ret = regmap_read(typec->regmap,
@@ -94,7 +98,21 @@ static int pmi8998_typec_apply(struct pmi8998_typec *typec)
 	if (ret)
 		return ret;
 
+	ret = regmap_read(typec->regmap,
+			  typec->base + TYPE_C_STATUS_2_REG, &dfp_status);
+	if (ret)
+		return ret;
+
 	role = pmi8998_typec_decode(status);
+
+	/*
+	 * An analog audio accessory (Ra on both CC lines) seen as a source: no
+	 * USB and no VBUS, but the headset lines go to the codec.
+	 */
+	audio = role == USB_ROLE_HOST &&
+		(dfp_status & DFP_TYPEC_MASK) == DFP_RA_RA;
+	if (audio)
+		role = USB_ROLE_NONE;
 	/* 补全：解析正反插方向，并向端点树（Graph）广播状态 */
 	if (!(status & CC_ATTACHED) || !(status & TYPEC_DEBOUNCE_DONE_STATUS)) {
 		orientation = TYPEC_ORIENTATION_NONE;
@@ -116,6 +134,15 @@ static int pmi8998_typec_apply(struct pmi8998_typec *typec)
 
 	/* 这一步最关键：自动触发 TUSB1046 和 QMP PHY 的翻转动作 */
 	typec_set_orientation(typec->port, orientation);
+
+	if (audio != typec->audio) {
+		ret = typec_set_mode(typec->port,
+				     audio ? TYPEC_MODE_AUDIO : TYPEC_STATE_USB);
+		if (ret)
+			dev_warn(typec->dev, "failed to set %s mode: %d\n",
+				 audio ? "audio" : "USB", ret);
+		typec->audio = audio;
+	}
 
 	if (role == typec->role)
 		return 0;
