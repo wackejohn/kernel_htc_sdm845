@@ -531,6 +531,13 @@
 	gpio-reserved-ranges = < 0 4>, /* SPI (Intel MNH Pixel Visual Core) */
 	<81 4>; /* SPI (most likely Fingerprint Cards FPC1075) */
 
+	spk_amp_rst_default: spk-amp-rst-default-state {
+		pins = "gpio28";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	qup_uart9_sleep: qup-uart9-sleep-state {
 		/* Keep both lines idling high so neither end sees garbage. */
 		tx-pins {
@@ -812,6 +819,27 @@
 		};
 	};
 
+	/*
+	 * The two speakers: TAS2557 at 0x4c (left, bottom) and 0x4d (right,
+	 * top), one firmware for both, as in HTC's sdm845-audio-ime.dtsi.
+	 */
+	tas2557: audio-codec@4c {
+		compatible = "ti,tas2557s";
+		reg = <0x4c>;
+		#sound-dai-cells = <1>;
+		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		irq-gpios = <&pm8998_gpios 17 GPIO_ACTIVE_HIGH>,
+			    <&pm8998_gpios 1 GPIO_ACTIVE_HIGH>;
+		ti,left-channel = <0x4c>;
+		ti,right-channel = <0x4d>;
+		ti,echo-ref = <1>;
+		ti,i2s-bits = <16>;
+		ti,load = <0>;
+		ti,bypass-tmax = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&spk_amp_rst_default &spk_amp_irq_default>;
+	};
+
 	backlight: backlight@2c {
 		compatible = "ti,lp8556";
 		reg = <0x2c>;
@@ -898,6 +926,14 @@
 };
 
 &pm8998_gpios {
+	spk_amp_irq_default: spk-amp-irq-default-state {
+		pins = "gpio1", "gpio17";
+		function = "normal";
+		input-enable;
+		bias-disable;
+		power-source = <0>;
+	};
+
 	usb_conn_therm_default: usb-conn-therm-default-state {
 		pins = "gpio11";
 		function = "normal";
@@ -1340,8 +1376,15 @@
 /*
  * Audio, as in HTC's sdm845-audio-ime.dtsi: the WCD934x codec on SLIMbus
  * (microphones and the USB-C headset) is wired as on Qualcomm's reference
- * design. The speakers (two TAS2557 on QUAT MI2S) are not hooked up yet.
+ * design. The speakers (two TAS2557) are on QUAT MI2S, SD1.
  */
+&q6afedai {
+	dai@22 {
+		reg = <QUATERNARY_MI2S_RX>;
+		qcom,sd-lines = <1>;
+	};
+};
+
 &q6asmdai {
 	dai@0 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
@@ -1361,8 +1404,10 @@
 };
 
 &sound {
-	compatible = "qcom,sdm845-sndcard";
+	compatible = "htc,ime-sndcard", "qcom,sdm845-sndcard";
 	model = "HTC U12+";
+	pinctrl-0 = <&quat_mi2s_active &quat_mi2s_sd0_active &quat_mi2s_sd1_active>;
+	pinctrl-names = "default";
 	audio-routing =
 		"RX_BIAS", "MCLK",
 		"AMIC2", "MIC BIAS2",	/* headset */
@@ -1401,6 +1446,21 @@
 		link-name = "MultiMedia4";
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	speaker-dai-link {
+		link-name = "Speaker Playback";
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tas2557 0>;
 		};
 	};
 
