@@ -298,6 +298,47 @@ static int pmi8998_fg_get_temp_threshold(struct pmi8998_fg_chip *chip,
 }
 
 /*
+ * Program the JEITA thresholds from the battery's temperature ranges: the
+ * charger stops charging outside operating-range-celsius, and between that
+ * and alert-celsius lowers the float voltage or current, as it is set up to.
+ */
+static int pmi8998_fg_set_temp_thresholds(struct pmi8998_fg_chip *chip)
+{
+	struct power_supply_battery_info *info;
+	int ret, i;
+
+	if (power_supply_get_battery_info(chip->batt_psy, &info))
+		return 0;
+
+	const struct {
+		u16 reg;
+		int temp;
+	} thresholds[] = {
+		{ BATT_INFO_JEITA_COLD, info->temp_min },
+		{ BATT_INFO_JEITA_COOL, info->temp_alert_min },
+		{ BATT_INFO_JEITA_WARM, info->temp_alert_max },
+		{ BATT_INFO_JEITA_HOT, info->temp_max },
+	};
+
+	for (i = 0; i < ARRAY_SIZE(thresholds); i++) {
+		u8 val;
+
+		if (thresholds[i].temp == INT_MIN || thresholds[i].temp == INT_MAX)
+			continue;
+
+		/* Resolution is 0.5C. Base is -30C. */
+		val = clamp((thresholds[i].temp + 30) * 2, 0, 255);
+		ret = pmi8998_fg_write(chip, &val, thresholds[i].reg, 1);
+		if (ret < 0) {
+			dev_err(chip->dev, "Failed to set JEITA threshold: %d\n", ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * Battery power supply
  */
 
@@ -652,6 +693,10 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "Failed to register battery\n");
 		return PTR_ERR(chip->batt_psy);
 	}
+
+	ret = pmi8998_fg_set_temp_thresholds(chip);
+	if (ret)
+		return ret;
 
 	platform_set_drvdata(pdev, chip);
 
