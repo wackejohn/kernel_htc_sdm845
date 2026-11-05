@@ -206,6 +206,15 @@
 		};
 	};
 
+	/* Flip cover, as HTC's sdm845-hallsensor-ime.dtsi */
+	hall-sensor {
+		compatible = "akm,ak8789";
+		n-pole-gpios = <&tlmm 124 GPIO_ACTIVE_HIGH>;
+		s-pole-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_default>;
+	};
+
 	vreg_tusb544_1v8: regulator-tusb544-1v8 {
 		compatible = "regulator-fixed";
 		regulator-name = "tusb544_1v8_en";
@@ -600,6 +609,13 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+	};
+
+	hall_default: hall-default-state {
+		pins = "gpio103", "gpio124";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
 	};
 
 	snt_default: snt-default-state {

@@ -901,6 +901,18 @@ config INPUT_IDEAPAD_SLIDEBAR
 	  To compile this driver as a module, choose M here: the
 	  module will be called ideapad_slidebar.
 
+config AK8789_HALLSENSOR
+	tristate "AKM AK8789 Hall effect switch"
+	depends on GPIOLIB
+	help
+	  Say Y here to enable support for the AKM AK8789 dual Hall effect
+	  switch, which detects the flip cover of the HTC U12+. It reports
+	  the keys and sysfs files of HTC's driver, and tells the nanohub
+	  sensor hub.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ak8789.
+
 config INPUT_DW7912
 	tristate "Dongwoon DW7912 haptic driver"
 	depends on I2C && LEDS_CLASS
