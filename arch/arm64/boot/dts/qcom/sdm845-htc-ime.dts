@@ -1384,6 +1384,11 @@
 	};
 
 	/* HTC's charging policy, on top of the charger and the fuel gauge */
+	/* The board data from ABL's /chosen/radio, for the modem */
+	htc-radio-smem {
+		compatible = "htc,radio-smem";
+	};
+
 	htc-battery {
 		compatible = "htc,ime-battery";
 		htc,charger = <&pmi8998_charger>;
