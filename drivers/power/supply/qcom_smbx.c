@@ -85,6 +85,8 @@ enum smb_generation {
 
 #define APSD_RESULT_STATUS				0x308
 #define APSD_RESULT_STATUS_MASK				GENMASK(6, 0)
+#define QC_3P0_BIT					BIT(6)
+#define QC_2P0_BIT					BIT(5)
 #define FLOAT_CHARGER_BIT				BIT(4)
 #define DCP_CHARGER_BIT					BIT(3)
 #define CDP_CHARGER_BIT					BIT(2)
@@ -100,12 +102,23 @@ enum smb_generation {
 #define CMD_ICL_OVERRIDE				0x342
 #define ICL_OVERRIDE_BIT				BIT(0)
 
+#define HVDCP_PULSE_COUNT_MAX				0x35b
+#define HVDCP_PULSE_COUNT_MAX_QC2_MASK			GENMASK(7, 6)
+#define HVDCP_PULSE_COUNT_MAX_QC2_9V			(1 << 6)
+#define HVDCP_PULSE_COUNT_MAX_QC3_MASK			GENMASK(5, 0)
+
+#define USBIN_ADAPTER_ALLOW_CFG				0x360
+#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
+#define USBIN_ADAPTER_ALLOW_5V_TO_9V			8
+
 #define TYPE_C_CFG					0x358
 #define APSD_START_ON_CC_BIT				BIT(7)
 #define FACTORY_MODE_DETECTION_EN_BIT			BIT(5)
 #define VCONN_OC_CFG_BIT				BIT(1)
 
 #define USBIN_OPTIONS_1_CFG				0x362
+#define HVDCP_AUTH_ALG_EN_CFG_BIT			BIT(6)
+#define HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT		BIT(5)
 #define AUTO_SRC_DETECT_BIT				BIT(3)
 #define HVDCP_EN_BIT					BIT(2)
 
@@ -195,6 +208,12 @@ enum smb_generation {
 #define SDP_CURRENT_UA					500000
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
+/* Enough for the 1.95 A fast charge current at the adapter's 9 V */
+#define HVDCP_CURRENT_UA				2000000
+/* Each pulse raises a QC 3.0 adapter by 200 mV; 10 is what HTC allowed */
+#define HVDCP_QC3_MAX_PULSES				10
+/* Checks for a QC adapter after APSD finds a DCP, a second apart */
+#define HVDCP_DETECT_TRIES				3
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
@@ -241,6 +260,7 @@ struct smb_chip {
 	enum smb_generation gen;
 
 	struct delayed_work status_change_work;
+	int hvdcp_tries;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -327,6 +347,20 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 		*val = POWER_SUPPLY_USB_TYPE_SDP;
 
 	return 0;
+}
+
+/*
+ * A QC adapter first shows up as a DCP; the hardware then runs its own
+ * detection and, in autonomous mode, raises the voltage.
+ */
+static bool smb_apsd_is_hvdcp(struct smb_chip *chip)
+{
+	unsigned int stat;
+
+	if (regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat))
+		return false;
+
+	return stat & (QC_2P0_BIT | QC_3P0_BIT);
 }
 
 /* Return 1 when in overvoltage state, else 0 or -errno */
@@ -473,7 +507,17 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = CDP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_DCP:
+		if (chip->gen == SMB2 && smb_apsd_is_hvdcp(chip)) {
+			current_ua = HVDCP_CURRENT_UA;
+			dev_dbg(chip->dev, "QC adapter\n");
+			break;
+		}
 		current_ua = chip->batt_info->constant_charge_current_max_ua;
+		if (chip->gen == SMB2 && chip->hvdcp_tries < HVDCP_DETECT_TRIES) {
+			chip->hvdcp_tries++;
+			schedule_delayed_work(&chip->status_change_work,
+					      msecs_to_jiffies(1000));
+		}
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
@@ -679,6 +723,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 
 	power_supply_changed(chip->chg_psy);
 
+	chip->hvdcp_tries = 0;
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
 
@@ -833,8 +878,22 @@ static const struct smb_init_register smb2_init_seq[] = {
 	  .mask = SMB2_SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT |
 		  SMB2_VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT,
 	  .val = SMB2_VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT },
+	/*
+	 * Let the hardware detect QC 2.0 and 3.0 adapters and raise them to at
+	 * most 9 V by itself (autonomous mode), with HTC's limits.
+	 */
+	{ .addr = HVDCP_PULSE_COUNT_MAX,
+	  .mask = HVDCP_PULSE_COUNT_MAX_QC2_MASK | HVDCP_PULSE_COUNT_MAX_QC3_MASK,
+	  .val = HVDCP_PULSE_COUNT_MAX_QC2_9V | HVDCP_QC3_MAX_PULSES },
+	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
+	  .mask = USBIN_ADAPTER_ALLOW_MASK,
+	  .val = USBIN_ADAPTER_ALLOW_5V_TO_9V },
+	{ .addr = USBIN_OPTIONS_1_CFG,
+	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+		  HVDCP_EN_BIT,
+	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+		 HVDCP_EN_BIT },
 	/* Enable charging */
-	{ .addr = USBIN_OPTIONS_1_CFG, .mask = HVDCP_EN_BIT, .val = 0 },
 	{ .addr = CHARGING_ENABLE_CMD,
 	  .mask = CHARGING_ENABLE_CMD_BIT,
 	  .val = CHARGING_ENABLE_CMD_BIT },
