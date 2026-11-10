@@ -107,9 +107,12 @@ static int pmi8998_typec_apply(struct pmi8998_typec *typec)
 
 	/*
 	 * An analog audio accessory (Ra on both CC lines) seen as a source: no
-	 * USB and no VBUS, but the headset lines go to the codec.
+	 * USB and no VBUS, but the headset lines go to the codec. The PMI8998
+	 * doesn't set CC_ATTACHED for one (status 4 reads 0x90), so as HTC's
+	 * smblib_get_prop_typec_mode(), go by the DFP status alone.
 	 */
-	audio = role == USB_ROLE_HOST &&
+	audio = (status & UFP_DFP_MODE_STATUS) &&
+		(status & TYPEC_DEBOUNCE_DONE_STATUS) &&
 		(dfp_status & DFP_TYPEC_MASK) == DFP_RA_RA;
 	if (audio)
 		role = USB_ROLE_NONE;
