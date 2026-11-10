@@ -243,6 +243,15 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		prtd->state = Q6ASM_STREAM_STOPPED;
 	}
 
+	/*
+	 * The reopened stream starts from the first buffer, and so does the
+	 * application after a prepare (e.g. recovering from an underrun).
+	 * Left behind, appl_ptr - queue_ptr wraps around and the ack queues
+	 * writes until the glink channel is out of intents (-EBUSY on every
+	 * later write, so the stream plays nothing until it is closed).
+	 */
+	prtd->queue_ptr = runtime->control->appl_ptr;
+
 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
 				       prtd->phys,
 				       (prtd->pcm_size / prtd->periods),
@@ -316,6 +325,8 @@ static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_sub
 	int i, ret = 0, avail_periods;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
+		if (runtime->control->appl_ptr < prtd->queue_ptr)
+			return 0;
 		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
 		for (i = 0; i < avail_periods; i++) {
 			ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
