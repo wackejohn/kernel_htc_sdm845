@@ -555,6 +555,15 @@
 		bias-disable;
 	};
 
+	/* AUD_USB_POSITION: high when the headset's mic and ground are routed right */
+	aud_usb_position_default: aud-usb-position-default-state {
+		pins = "gpio128";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	/* miclr_flip_en and miclr_dgnd_sw_en, with the FSA4476 */
 	usbc_audio_sw_default: usbc-audio-sw-default-state {
 		pins = "gpio7", "gpio104";
@@ -992,6 +1001,15 @@
 
 	fsa4476_default: fsa4476-default-state {
 		pins = "gpio6", "gpio7", "gpio10";
+		function = "normal";
+		bias-disable;
+		power-source = <0>;
+		output-low;
+	};
+
+	/* AUD_HSMIC_2V85_EN */
+	aud_hsmic_bias_default: aud-hsmic-bias-default-state {
+		pins = "gpio15";
 		function = "normal";
 		bias-disable;
 		power-source = <0>;
@@ -1578,6 +1596,11 @@
 
 &wcd9340 {
 	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+	/* HTC's Type-C headset orientation detection, see wcd934x_detect_orientation() */
+	htc,usb-position-gpios = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+	htc,hsmic-bias-gpios = <&pm8998_gpios 15 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&wcd_intr_default &aud_usb_position_default &aud_hsmic_bias_default>;
+	pinctrl-names = "default";
 	/* The headset lines come through the FSA4476 */
 	mode-switch;
 	orientation-switch;

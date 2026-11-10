@@ -4,6 +4,8 @@
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mfd/wcd934x/registers.h>
@@ -562,6 +564,9 @@ struct wcd934x_codec {
 	unsigned long typec_mode;
 	enum typec_orientation typec_orientation;
 	struct typec_switch *typec_switch;
+	/* HTC: which way round the plug is, and the headset mic's own bias */
+	struct gpio_desc *usb_position_gpio;
+	struct gpio_desc *ext_micbias_gpio;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -5832,11 +5837,10 @@ static int wcd934x_typec_mux_set(struct typec_mux_dev *mux,
 	return 0;
 }
 
-/* Swap mic and ground through the analog audio switch */
-static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
+/* Route mic and ground through the analog audio switch */
+static bool wcd934x_set_gnd_mic(struct wcd934x_codec *wcd,
+				enum typec_orientation orientation)
 {
-	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
-
 	if (!wcd->typec_switch) {
 		struct typec_switch *sw = fwnode_typec_switch_get(dev_fwnode(wcd->dev->parent));
 
@@ -5845,11 +5849,55 @@ static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
 		wcd->typec_switch = sw;
 	}
 
-	typec_switch_set(wcd->typec_switch,
-			 wcd->typec_orientation == TYPEC_ORIENTATION_REVERSE ?
-				TYPEC_ORIENTATION_NORMAL : TYPEC_ORIENTATION_REVERSE);
+	typec_switch_set(wcd->typec_switch, orientation);
 
 	return true;
+}
+
+static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+
+	return wcd934x_set_gnd_mic(wcd, wcd->typec_orientation == TYPEC_ORIENTATION_REVERSE ?
+				   TYPEC_ORIENTATION_NORMAL : TYPEC_ORIENTATION_REVERSE);
+}
+
+#define WCD934X_USB_POSITION_SETTLE_US	50000
+#define WCD934X_USB_POSITION_RETRIES	30
+
+/*
+ * As HTC's htc_headset_irq_handler(): with the mic biased (MICBIAS2 and the
+ * headset mic's own 2.85 V), the board reads high on the position line when
+ * mic and ground are the right way round for the plug. Try one way and the
+ * other until it does, 50 ms each. The MBHC can't tell itself: the wrong
+ * way round, the headphones have no ground, the impedance ramp fails and
+ * the plug is taken for a mono one (or nothing plays).
+ */
+static void wcd934x_detect_orientation(struct snd_soc_component *component)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(component);
+	enum typec_orientation orientation = TYPEC_ORIENTATION_NORMAL;
+	int retry;
+
+	gpiod_set_value_cansleep(wcd->ext_micbias_gpio, 1);
+
+	for (retry = 0; retry < WCD934X_USB_POSITION_RETRIES; retry++) {
+		wcd934x_set_gnd_mic(wcd, orientation);
+		fsleep(WCD934X_USB_POSITION_SETTLE_US);
+		if (gpiod_get_value_cansleep(wcd->usb_position_gpio))
+			break;
+		orientation = orientation == TYPEC_ORIENTATION_NORMAL ?
+			      TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+	}
+
+	gpiod_set_value_cansleep(wcd->ext_micbias_gpio, 0);
+
+	if (retry == WCD934X_USB_POSITION_RETRIES)
+		dev_warn(wcd->dev, "headset orientation not found\n");
+	else
+		dev_dbg(wcd->dev, "headset %s after %d tries\n",
+			orientation == TYPEC_ORIENTATION_REVERSE ? "reversed" : "normal",
+			retry + 1);
 }
 
 static void wcd934x_typec_mux_unregister(void *data)
@@ -5961,9 +6009,37 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 
 #if IS_ENABLED(CONFIG_TYPEC)
 	if (of_graph_is_present(dev->of_node)) {
+		struct fwnode_handle *fwnode = of_fwnode_handle(dev->of_node);
+
 		wcd->typec_analog_mux = true;
 		cfg->typec_analog_mux = true;
 		cfg->swap_gnd_mic = wcd934x_swap_gnd_mic;
+
+		wcd->usb_position_gpio = devm_fwnode_gpiod_get(wcd->dev, fwnode,
+							       "htc,usb-position",
+							       GPIOD_IN, "usb-position");
+		if (IS_ERR(wcd->usb_position_gpio)) {
+			if (PTR_ERR(wcd->usb_position_gpio) != -ENOENT)
+				return dev_err_probe(dev, PTR_ERR(wcd->usb_position_gpio),
+						     "failed to get the USB position GPIO\n");
+			wcd->usb_position_gpio = NULL;
+		}
+
+		if (wcd->usb_position_gpio) {
+			wcd->ext_micbias_gpio = devm_fwnode_gpiod_get(wcd->dev, fwnode,
+								      "htc,hsmic-bias",
+								      GPIOD_OUT_LOW,
+								      "hsmic-bias");
+			if (IS_ERR(wcd->ext_micbias_gpio)) {
+				if (PTR_ERR(wcd->ext_micbias_gpio) != -ENOENT)
+					return dev_err_probe(dev, PTR_ERR(wcd->ext_micbias_gpio),
+							     "failed to get the mic bias GPIO\n");
+				wcd->ext_micbias_gpio = NULL;
+			}
+			/* As HTC: the board decides, the MBHC doesn't swap */
+			cfg->detect_orientation = wcd934x_detect_orientation;
+			cfg->swap_gnd_mic = NULL;
+		}
 	}
 #endif
 

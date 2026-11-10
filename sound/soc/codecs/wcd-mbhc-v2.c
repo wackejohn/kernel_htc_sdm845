@@ -77,6 +77,9 @@ struct wcd_mbhc {
 	enum wcd_mbhc_hph_type hph_type;
 	/* Holds mbhc detection method - ADC/Legacy */
 	int mbhc_detection_logic;
+	/* HPH over current retries, and whether we gave up (irq disabled) */
+	u8 hphlocp_cnt, hphrocp_cnt;
+	bool hphlocp_off, hphrocp_off;
 };
 
 static inline int wcd_mbhc_write_field(const struct wcd_mbhc *mbhc,
@@ -402,11 +405,28 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 			    WCD_MBHC_JACK_MASK);
 }
 
+/* A plug change starts a new over current detection session */
+static void wcd_mbhc_reset_ocp(struct wcd_mbhc *mbhc)
+{
+	mbhc->hphlocp_cnt = 0;
+	mbhc->hphrocp_cnt = 0;
+	if (mbhc->hphlocp_off) {
+		mbhc->hphlocp_off = false;
+		enable_irq(mbhc->intr_ids->hph_left_ocp);
+	}
+	if (mbhc->hphrocp_off) {
+		mbhc->hphrocp_off = false;
+		enable_irq(mbhc->intr_ids->hph_right_ocp);
+	}
+}
+
 static void wcd_mbhc_report_plug(struct wcd_mbhc *mbhc, int insertion,
 				 enum snd_jack_types jack_type)
 {
 
 	WARN_ON(!mutex_is_locked(&mbhc->lock));
+
+	wcd_mbhc_reset_ocp(mbhc);
 
 	if (!insertion) /* Report removal */
 		wcd_mbhc_report_plug_removal(mbhc, jack_type);
@@ -618,6 +638,21 @@ int wcd_mbhc_typec_report_plug(struct wcd_mbhc *mbhc)
 		mbhc->mbhc_cb->clk_setup(mbhc->component, true);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 1);
 
+	if (mbhc->cfg->detect_orientation) {
+		struct snd_soc_component *component = mbhc->component;
+
+		mbhc->mbhc_cb->mbhc_bias(component, true);
+		mbhc->mbhc_cb->mbhc_micbias_control(component, MIC_BIAS_2, MICB_ENABLE);
+		if (mbhc->mbhc_cb->mbhc_micb_ctrl_thr_mic)
+			mbhc->mbhc_cb->mbhc_micb_ctrl_thr_mic(component, MIC_BIAS_2, true);
+
+		mbhc->cfg->detect_orientation(component);
+
+		if (mbhc->mbhc_cb->mbhc_micb_ctrl_thr_mic)
+			mbhc->mbhc_cb->mbhc_micb_ctrl_thr_mic(component, MIC_BIAS_2, false);
+		mbhc->mbhc_cb->mbhc_micbias_control(component, MIC_BIAS_2, MICB_DISABLE);
+	}
+
 	schedule_work(&mbhc->mbhc_plug_detect_work);
 
 	return 0;
@@ -733,13 +768,33 @@ exit:
 
 static irqreturn_t wcd_mbhc_hph_ocp_irq(struct wcd_mbhc *mbhc, bool hphr)
 {
+	u8 *cnt = hphr ? &mbhc->hphrocp_cnt : &mbhc->hphlocp_cnt;
 
-	/* TODO Find a better way to report this to Userspace */
+	/*
+	 * As Qualcomm's downstream driver, retry a limited number of times
+	 * and then leave the interrupt off until the next plug change. Re-
+	 * arming the detection on every interrupt never ends while the
+	 * output stays shorted (e.g. pulling a Type-C headset out during
+	 * playback), and the interrupt storm starved the system.
+	 */
+	if (*cnt < WCD_MBHC_OCP_ATTEMPT) {
+		(*cnt)++;
+		dev_dbg(mbhc->dev, "MBHC Over Current on %s, retry %u\n",
+			hphr ? "HPHR" : "HPHL", *cnt);
+		wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 0);
+		wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 1);
+		return IRQ_HANDLED;
+	}
+
 	dev_err(mbhc->dev, "MBHC Over Current on %s detected\n",
 		hphr ? "HPHR" : "HPHL");
-
-	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 0);
-	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 1);
+	if (hphr) {
+		mbhc->hphrocp_off = true;
+		disable_irq_nosync(mbhc->intr_ids->hph_right_ocp);
+	} else {
+		mbhc->hphlocp_off = true;
+		disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
+	}
 
 	return IRQ_HANDLED;
 }

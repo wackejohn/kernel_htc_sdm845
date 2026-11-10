@@ -65,6 +65,7 @@ enum wcd_mbhc_field_function {
 #define WCD_MBHC_KEYCODE_NUM 8
 #define WCD_MBHC_USLEEP_RANGE_MARGIN_US 100
 #define WCD_MBHC_THR_HS_MICB_MV  2700
+#define WCD_MBHC_OCP_ATTEMPT 20
 #define WCD_MONO_HS_MIN_THR	2
 
 enum wcd_mbhc_detect_logic {
@@ -195,6 +196,11 @@ struct wcd_mbhc_config {
 	bool mono_stero_detection;
 	bool typec_analog_mux;
 	bool (*swap_gnd_mic)(struct snd_soc_component *component);
+	/*
+	 * Optional, for a Type-C analog headset: route mic and ground for the
+	 * plug orientation (with the mic bias on) before the plug detection.
+	 */
+	void (*detect_orientation)(struct snd_soc_component *component);
 	bool hs_ext_micbias;
 	bool gnd_det_en;
 	uint32_t linein_th;
