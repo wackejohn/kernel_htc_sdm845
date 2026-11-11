@@ -559,6 +559,7 @@ struct wcd934x_codec {
 	struct mutex micb_lock;
 	u32 micb_ref[WCD934X_MAX_MICBIAS];
 	u32 pullup_ref[WCD934X_MAX_MICBIAS];
+	u32 mbhc_micb_ref[WCD934X_MAX_MICBIAS];
 	/* Headset on the USB-C connector, behind an analog audio switch */
 	bool typec_analog_mux;
 	unsigned long typec_mode;
@@ -2461,10 +2462,29 @@ static int wcd934x_mbhc_request_micbias(struct snd_soc_component *component,
 					int micb_num, int req)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
+	int micb_index = micb_num - 1;
 	int ret;
 
-	if (req == MICB_ENABLE)
-		__wcd934x_cdc_mclk_enable(wcd, true);
+	if (micb_index < 0 || micb_index >= WCD934X_MAX_MICBIAS)
+		return -EINVAL;
+
+	/*
+	 * The MBHC disables the micbias on removal whether or not it still
+	 * holds it, so only drop what it took. Otherwise the clock and the
+	 * analog bias get turned off once too often: sysclk_users goes
+	 * negative, the next enable no longer turns ANA_BIAS on, and the
+	 * micbias (and any playback) has no bias.
+	 */
+	if (req == MICB_ENABLE) {
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+		wcd->mbhc_micb_ref[micb_index]++;
+	} else if (req == MICB_DISABLE) {
+		if (!wcd->mbhc_micb_ref[micb_index])
+			return 0;
+		wcd->mbhc_micb_ref[micb_index]--;
+	}
 
 	ret = wcd934x_micbias_control(component, micb_num, req, false);
 
