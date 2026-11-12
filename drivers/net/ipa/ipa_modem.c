@@ -11,6 +11,7 @@
 #include <linux/netdevice.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
+#include <linux/uaccess.h>
 #include <net/pkt_sched.h>
 
 #include <linux/remoteproc/qcom_rproc.h>
@@ -209,10 +210,113 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+/* Legacy RmNet ioctl commands used by Qualcomm netmgrd / dsi_netctrl */
+#define RMNET_IOCTL_SET_LLP_ETHERNET		0x000089f1
+#define RMNET_IOCTL_SET_LLP_IP			0x000089f2
+#define RMNET_IOCTL_GET_LLP			0x000089f3
+#define RMNET_IOCTL_SET_QOS_ENABLE		0x000089f4
+#define RMNET_IOCTL_SET_QOS_DISABLE		0x000089f5
+#define RMNET_IOCTL_GET_QOS			0x000089f6
+#define RMNET_IOCTL_GET_OPMODE			0x000089f7
+#define RMNET_IOCTL_OPEN			0x000089f8
+#define RMNET_IOCTL_CLOSE			0x000089f9
+#define RMNET_IOCTL_FLOW_SET_HNDL		0x000089fc
+#define RMNET_IOCTL_EXTENDED			0x000089fd
+
+#define RMNET_IOCTL_GET_SUPPORTED_FEATURES	0x0000
+#define RMNET_IOCTL_SET_MRU			0x0001
+#define RMNET_IOCTL_GET_MRU			0x0002
+#define RMNET_IOCTL_GET_EPID			0x0003
+#define RMNET_IOCTL_GET_DRIVER_NAME		0x0004
+#define RMNET_IOCTL_GET_EP_PAIR			0x0010
+#define RMNET_IOCTL_GET_SG_SUPPORT		0x0017
+
+#define RMNET_MODE_NONE				0x00
+#define RMNET_MODE_LLP_IP			0x02
+
+struct ipa_rmnet_ioctl_extended {
+	u32 extended_ioctl;
+	union {
+		u32 data;
+		char if_name[IFNAMSIZ];
+		struct {
+			u32 mux_id;
+			char vchannel_name[IFNAMSIZ];
+		} rmnet_mux_val;
+		struct {
+			u32 consumer_pipe_num;
+			u32 producer_pipe_num;
+		} ipa_ep_pair;
+	} u;
+};
+
+static int ipa_siocdevprivate(struct net_device *netdev, struct ifreq *ifr,
+			      void __user *data, int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct ipa_rmnet_ioctl_extended ext;
+	u32 mode;
+
+	switch (cmd) {
+	case RMNET_IOCTL_SET_LLP_ETHERNET:
+	case RMNET_IOCTL_SET_LLP_IP:
+	case RMNET_IOCTL_SET_QOS_DISABLE:
+	case RMNET_IOCTL_OPEN:
+	case RMNET_IOCTL_CLOSE:
+	case RMNET_IOCTL_FLOW_SET_HNDL:
+		return 0;
+	case RMNET_IOCTL_SET_QOS_ENABLE:
+		return -EINVAL;
+	case RMNET_IOCTL_GET_LLP:
+	case RMNET_IOCTL_GET_OPMODE:
+		if (!data)
+			return -EINVAL;
+		mode = RMNET_MODE_LLP_IP;
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	case RMNET_IOCTL_GET_QOS:
+		if (!data)
+			return -EINVAL;
+		mode = RMNET_MODE_NONE;
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	case RMNET_IOCTL_EXTENDED:
+		if (!data)
+			return -EINVAL;
+		if (copy_from_user(&ext, data, sizeof(ext)))
+			return -EFAULT;
+		switch (ext.extended_ioctl) {
+		case RMNET_IOCTL_GET_SUPPORTED_FEATURES:
+			ext.u.data = 0x7;
+			break;
+		case RMNET_IOCTL_GET_MRU:
+			ext.u.data = netdev->mtu;
+			break;
+		case RMNET_IOCTL_GET_EPID:
+			ext.u.data = 1;
+			break;
+		case RMNET_IOCTL_GET_DRIVER_NAME:
+			strscpy(ext.u.if_name, netdev->name, IFNAMSIZ);
+			break;
+		case RMNET_IOCTL_GET_EP_PAIR:
+			ext.u.ipa_ep_pair.consumer_pipe_num = priv->tx->endpoint_id;
+			ext.u.ipa_ep_pair.producer_pipe_num = priv->rx->endpoint_id;
+			break;
+		case RMNET_IOCTL_GET_SG_SUPPORT:
+			ext.u.data = 1;
+			break;
+		default:
+			break;
+		}
+		return copy_to_user(data, &ext, sizeof(ext)) ? -EFAULT : 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static const struct net_device_ops ipa_modem_ops = {
-	.ndo_open	= ipa_open,
-	.ndo_stop	= ipa_stop,
-	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_open		= ipa_open,
+	.ndo_stop		= ipa_stop,
+	.ndo_start_xmit		= ipa_start_xmit,
+	.ndo_siocdevprivate	= ipa_siocdevprivate,
 };
 
 /** ipa_modem_netdev_setup() - netdev setup function for the modem */
@@ -225,7 +329,7 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 	netdev->hard_header_len = 0;
 	netdev->min_header_len = ETH_HLEN;
 	netdev->min_mtu = ETH_MIN_MTU;
-	netdev->max_mtu = IPA_MTU;
+	netdev->max_mtu = 2000;
 	netdev->mtu = netdev->max_mtu;
 	netdev->addr_len = 0;
 	netdev->tx_queue_len = DEFAULT_TX_QUEUE_LEN;

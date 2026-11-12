@@ -249,10 +249,127 @@ static void rmnet_force_unassociate_device(struct net_device *real_dev)
 	}
 }
 
+/* Legacy RmNet ioctl fallback for live-loaded ipa.ko without ndo_siocdevprivate */
+#define RMNET_IOCTL_SET_LLP_ETHERNET		0x000089f1
+#define RMNET_IOCTL_SET_LLP_IP			0x000089f2
+#define RMNET_IOCTL_GET_LLP			0x000089f3
+#define RMNET_IOCTL_SET_QOS_ENABLE		0x000089f4
+#define RMNET_IOCTL_SET_QOS_DISABLE		0x000089f5
+#define RMNET_IOCTL_GET_QOS			0x000089f6
+#define RMNET_IOCTL_GET_OPMODE			0x000089f7
+#define RMNET_IOCTL_OPEN			0x000089f8
+#define RMNET_IOCTL_CLOSE			0x000089f9
+#define RMNET_IOCTL_FLOW_SET_HNDL		0x000089fc
+#define RMNET_IOCTL_EXTENDED			0x000089fd
+
+#define RMNET_IOCTL_GET_SUPPORTED_FEATURES	0x0000
+#define RMNET_IOCTL_SET_MRU			0x0001
+#define RMNET_IOCTL_GET_MRU			0x0002
+#define RMNET_IOCTL_GET_EPID			0x0003
+#define RMNET_IOCTL_GET_DRIVER_NAME		0x0004
+#define RMNET_IOCTL_GET_EP_PAIR			0x0010
+#define RMNET_IOCTL_GET_SG_SUPPORT		0x0017
+
+#define RMNET_MODE_NONE				0x00
+#define RMNET_MODE_LLP_IP			0x02
+
+struct rmnet_ipa_ioctl_extended {
+	u32 extended_ioctl;
+	union {
+		u32 data;
+		char if_name[IFNAMSIZ];
+		struct {
+			u32 mux_id;
+			char vchannel_name[IFNAMSIZ];
+		} rmnet_mux_val;
+		struct {
+			u32 consumer_pipe_num;
+			u32 producer_pipe_num;
+		} ipa_ep_pair;
+	} u;
+};
+
+static int rmnet_ipa_siocdevprivate(struct net_device *netdev, struct ifreq *ifr,
+				    void __user *data, int cmd)
+{
+	struct rmnet_ipa_ioctl_extended ext;
+	u32 mode;
+
+	switch (cmd) {
+	case RMNET_IOCTL_SET_LLP_ETHERNET:
+	case RMNET_IOCTL_SET_LLP_IP:
+	case RMNET_IOCTL_SET_QOS_DISABLE:
+	case RMNET_IOCTL_OPEN:
+	case RMNET_IOCTL_CLOSE:
+	case RMNET_IOCTL_FLOW_SET_HNDL:
+		return 0;
+	case RMNET_IOCTL_SET_QOS_ENABLE:
+		return -EINVAL;
+	case RMNET_IOCTL_GET_LLP:
+	case RMNET_IOCTL_GET_OPMODE:
+		if (!data)
+			return -EINVAL;
+		mode = RMNET_MODE_LLP_IP;
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	case RMNET_IOCTL_GET_QOS:
+		if (!data)
+			return -EINVAL;
+		mode = RMNET_MODE_NONE;
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	case RMNET_IOCTL_EXTENDED:
+		if (!data)
+			return -EINVAL;
+		if (copy_from_user(&ext, data, sizeof(ext)))
+			return -EFAULT;
+		switch (ext.extended_ioctl) {
+		case RMNET_IOCTL_GET_SUPPORTED_FEATURES:
+			ext.u.data = 0x7;
+			break;
+		case RMNET_IOCTL_GET_MRU:
+			ext.u.data = netdev->mtu;
+			break;
+		case RMNET_IOCTL_GET_EPID:
+			ext.u.data = 1;
+			break;
+		case RMNET_IOCTL_GET_DRIVER_NAME:
+			strscpy(ext.u.if_name, netdev->name, IFNAMSIZ);
+			break;
+		case RMNET_IOCTL_GET_EP_PAIR:
+			ext.u.ipa_ep_pair.consumer_pipe_num = 2;
+			ext.u.ipa_ep_pair.producer_pipe_num = 10;
+			break;
+		case RMNET_IOCTL_GET_SG_SUPPORT:
+			ext.u.data = 1;
+			break;
+		default:
+			break;
+		}
+		return copy_to_user(data, &ext, sizeof(ext)) ? -EFAULT : 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static struct net_device_ops rmnet_ipa_patched_ops;
+static const struct net_device_ops *rmnet_ipa_orig_ops;
+
 static int rmnet_config_notify_cb(struct notifier_block *nb,
 				  unsigned long event, void *data)
 {
 	struct net_device *real_dev = netdev_notifier_info_to_dev(data);
+
+	if (event == NETDEV_REGISTER && !strcmp(real_dev->name, "rmnet_ipa0")) {
+		if (real_dev->max_mtu < 2000) {
+			real_dev->max_mtu = 2000;
+			real_dev->mtu = 2000;
+		}
+		if (real_dev->netdev_ops && !real_dev->netdev_ops->ndo_siocdevprivate) {
+			rmnet_ipa_orig_ops = real_dev->netdev_ops;
+			rmnet_ipa_patched_ops = *real_dev->netdev_ops;
+			rmnet_ipa_patched_ops.ndo_siocdevprivate = rmnet_ipa_siocdevprivate;
+			real_dev->netdev_ops = &rmnet_ipa_patched_ops;
+		}
+	}
 
 	if (!rmnet_is_real_dev_registered(real_dev))
 		return NOTIFY_DONE;
@@ -517,6 +634,18 @@ static int __init rmnet_init(void)
 
 static void __exit rmnet_exit(void)
 {
+	struct net_device *dev;
+
+	rtnl_lock();
+	for_each_netdev(&init_net, dev) {
+		if (!strcmp(dev->name, "rmnet_ipa0") &&
+		    dev->netdev_ops == &rmnet_ipa_patched_ops &&
+		    rmnet_ipa_orig_ops) {
+			dev->netdev_ops = rmnet_ipa_orig_ops;
+		}
+	}
+	rtnl_unlock();
+
 	rtnl_link_unregister(&rmnet_link_ops);
 	unregister_netdevice_notifier(&rmnet_dev_notifier);
 }
