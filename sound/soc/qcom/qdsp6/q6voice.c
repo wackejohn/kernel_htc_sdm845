@@ -62,6 +62,7 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	q6cvp_send_media_format(cvp, tx_port, true);
 
 	q6cvp_topology_commit(cvp);
+	q6cvp_send_mfc_config(cvp);
 
 	return cvp;
 }

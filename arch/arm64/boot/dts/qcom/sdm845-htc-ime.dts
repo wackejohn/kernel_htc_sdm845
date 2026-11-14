@@ -1519,6 +1519,10 @@
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
+
+	dai@2 {
+		reg = <VOICEMMODE2>;
+	};
 };
 
 &sound {
@@ -1616,6 +1620,13 @@
 
 		codec {
 			sound-dai = <&wcd9340 1>;
+		};
+	};
+
+	voicemmode2-dai-link {
+		link-name = "VoiceMMode2";
+		cpu {
+			sound-dai = <&q6voicedai VOICEMMODE2>;
 		};
 	};
 };
