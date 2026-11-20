@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <linux/dma-buf.h>
+#include <linux/elf.h>
+#include <linux/firmware.h>
+#include <linux/fs.h>
+#include <linux/firmware/qcom/qcom_qseecom.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/qseecom.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#define QSEECOM_LEGACY_RESULT_SUCCESS		0
+#define QSEECOM_LEGACY_RESULT_INCOMPLETE	1
+#define QSEECOM_LEGACY_RESP_LISTENER_ID		0xee02
+
+struct qseecom_legacy_listener {
+	struct list_head node;
+	u32 id;
+	size_t size;
+	void __user *user_buf;
+	void *tz_buf;
+	wait_queue_head_t receive_wq;
+	wait_queue_head_t response_wq;
+	wait_queue_head_t active_wq;
+	bool receive_pending;
+	bool response_pending;
+	bool abort;
+	unsigned int active;
+};
+
+static LIST_HEAD(qseecom_legacy_listeners);
+static DEFINE_MUTEX(qseecom_legacy_listener_lock);
+static DEFINE_MUTEX(qseecom_legacy_app_lock);
+static bool qseecom_legacy_commonlib_loaded;
+static bool qseecom_legacy_commonlib64_loaded;
+
+struct qseecom_legacy_context {
+	struct qseecom_client *client;
+	struct qseecom_legacy_listener *listener;
+};
+
+static int qseecom_legacy_open(struct inode *inode, struct file *file)
+{
+	struct qseecom_legacy_context *ctx;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+
+	file->private_data = ctx;
+	return 0;
+}
+
+static void qseecom_legacy_unregister_listener(struct qseecom_legacy_context *ctx)
+{
+	struct qseecom_legacy_listener *listener = ctx->listener;
+
+	if (!listener)
+		return;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->abort = true;
+	wake_up_interruptible(&listener->receive_wq);
+	wake_up_interruptible(&listener->response_wq);
+	while (listener->active) {
+		mutex_unlock(&qseecom_legacy_listener_lock);
+		wait_event(listener->active_wq, !listener->active);
+		mutex_lock(&qseecom_legacy_listener_lock);
+	}
+	list_del(&listener->node);
+	mutex_unlock(&qseecom_legacy_listener_lock);
+
+	qcom_scm_qseecom_listener_unregister(listener->id);
+	qcom_tzmem_free(listener->tz_buf);
+	kfree(listener);
+	ctx->listener = NULL;
+}
+
+static int qseecom_legacy_release(struct inode *inode, struct file *file)
+{
+	struct qseecom_legacy_context *ctx = file->private_data;
+
+	qseecom_legacy_unregister_listener(ctx);
+	kfree(ctx);
+	return 0;
+}
+
+static int qseecom_legacy_get_version(unsigned long arg)
+{
+	struct qseecom_qseos_version_req req = {};
+	int ret;
+
+	ret = qcom_scm_qseecom_get_version(&req.qseos_version);
+	if (ret)
+		return ret;
+
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static int qseecom_legacy_query_app(struct qseecom_legacy_context *ctx,
+				    unsigned long arg)
+{
+	struct qseecom_qseos_app_load_query req = {};
+	struct qseecom_client *client;
+	int ret;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	req.app_name[MAX_APP_NAME_SIZE - 1] = '\0';
+	ret = qcom_qseecom_client_lookup(req.app_name, &client);
+	if (ret)
+		return ret;
+
+	if (client) {
+		ctx->client = client;
+		req.app_id = client->app_id;
+		req.app_arch = client->app_arch;
+	} else {
+		ret = qcom_scm_qseecom_app_get_id(req.app_name, &req.app_id);
+		if (ret == -ENOENT)
+			ret = 0;
+		if (ret)
+			return ret;
+	}
+
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+
+	return client ? -EEXIST : 0;
+}
+
+static int qseecom_legacy_process_listener(u64 id,
+		struct qcom_scm_qseecom_response *response);
+
+static int qseecom_legacy_load_commonlib(const char *name)
+{
+	struct qcom_scm_qseecom_response response;
+	const struct firmware *fw = NULL;
+	struct qcom_tzmem_pool *pool;
+	char path[MAX_APP_NAME_SIZE + 8];
+	void *image = NULL;
+	size_t image_size;
+	size_t mdt_size;
+	size_t offset;
+	int images;
+	int ret;
+	int i;
+
+	snprintf(path, sizeof(path), "%s.mdt", name);
+	ret = request_firmware(&fw, path, NULL);
+	if (ret)
+		return ret;
+	if (fw->size < sizeof(Elf64_Ehdr) ||
+	    memcmp(fw->data, ELFMAG, SELFMAG)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (fw->data[EI_CLASS] == ELFCLASS32)
+		images = ((Elf32_Ehdr *)fw->data)->e_phnum;
+	else if (fw->data[EI_CLASS] == ELFCLASS64)
+		images = ((Elf64_Ehdr *)fw->data)->e_phnum;
+	else {
+		ret = -EINVAL;
+		goto out;
+	}
+	image_size = fw->size;
+	mdt_size = image_size;
+
+	for (i = 0; i < images; i++) {
+		snprintf(path, sizeof(path), "%s.b%02d", name, i);
+		release_firmware(fw);
+		fw = NULL;
+		ret = request_firmware(&fw, path, NULL);
+		if (ret)
+			goto out;
+		if (image_size > SZ_2M - fw->size) {
+			ret = -EINVAL;
+			goto out;
+		}
+		image_size += fw->size;
+	}
+
+	pool = qcom_qseecom_get_ta_tzmem_pool();
+	if (!pool) {
+		ret = -ENODEV;
+		goto out;
+	}
+	image = qcom_tzmem_alloc(pool, image_size, GFP_KERNEL);
+	if (!image) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	snprintf(path, sizeof(path), "%s.mdt", name);
+	release_firmware(fw);
+	fw = NULL;
+	ret = request_firmware(&fw, path, NULL);
+	if (ret)
+		goto out_free;
+	memcpy(image, fw->data, fw->size);
+	offset = fw->size;
+
+	for (i = 0; i < images; i++) {
+		snprintf(path, sizeof(path), "%s.b%02d", name, i);
+		release_firmware(fw);
+		fw = NULL;
+		ret = request_firmware(&fw, path, NULL);
+		if (ret)
+			goto out_free;
+		memcpy(image + offset, fw->data, fw->size);
+		offset += fw->size;
+	}
+
+	for (;;) {
+		ret = qcom_scm_qseecom_commonlib_load(image, image_size, mdt_size,
+						      &response);
+		if (ret)
+			goto out_free;
+		if (response.result == QSEECOM_LEGACY_RESULT_SUCCESS)
+			break;
+		if (response.result != QSEECOM_LEGACY_RESULT_INCOMPLETE ||
+		    response.resp_type != QSEECOM_LEGACY_RESP_LISTENER_ID) {
+			ret = -EIO;
+			goto out_free;
+		}
+		ret = qseecom_legacy_process_listener(response.data, &response);
+		if (ret)
+			goto out_free;
+	}
+
+out_free:
+	qcom_tzmem_free(image);
+out:
+	if (fw)
+		release_firmware(fw);
+	return ret;
+}
+
+static int qseecom_legacy_load_app(struct qseecom_legacy_context *ctx,
+				   unsigned long arg)
+{
+	struct qseecom_load_img_req req = {};
+	struct qcom_scm_qseecom_response response;
+	struct qcom_tzmem_pool *pool;
+	struct iosys_map map;
+	struct dma_buf *dmabuf;
+	struct qseecom_client *client;
+	void *image = NULL;
+	bool retry;
+	int ret;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	req.img_name[MAX_APP_NAME_SIZE - 1] = '\0';
+	ret = qcom_qseecom_client_lookup(req.img_name, &client);
+	if (ret)
+		return ret;
+	if (client) {
+		ctx->client = client;
+		req.app_id = client->app_id;
+		goto out_copy;
+	}
+
+	if (!req.img_len || req.img_len > SZ_2M || req.mdt_len > req.img_len ||
+	    (req.app_arch != ELFCLASS32 && req.app_arch != ELFCLASS64))
+		return -EINVAL;
+
+	retry = req.app_arch == ELFCLASS32;
+	if (req.app_arch == ELFCLASS32 && !qseecom_legacy_commonlib_loaded) {
+		ret = qseecom_legacy_load_commonlib("cmnlib");
+		if (ret)
+			pr_warn("cmnlib load returned %d; trying TA load\n", ret);
+		else
+			qseecom_legacy_commonlib_loaded = true;
+	}
+	if (req.app_arch == ELFCLASS64 && !qseecom_legacy_commonlib64_loaded) {
+		ret = qseecom_legacy_load_commonlib("cmnlib64");
+		if (ret)
+			pr_warn("cmnlib64 load returned %d; trying TA load\n", ret);
+		else
+			qseecom_legacy_commonlib64_loaded = true;
+	}
+
+	dmabuf = dma_buf_get(req.ifd_data_fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+	if (req.img_len > dmabuf->size) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+
+	ret = dma_buf_vmap(dmabuf, &map);
+	if (ret)
+		goto out_put;
+
+	pool = qcom_qseecom_get_ta_tzmem_pool();
+	if (!pool) {
+		ret = -ENODEV;
+		goto out_vunmap;
+	}
+	image = qcom_tzmem_alloc(pool, req.img_len, GFP_KERNEL);
+	if (!image) {
+		ret = -ENOMEM;
+		goto out_vunmap;
+	}
+	memcpy(image, map.vaddr, req.img_len);
+
+	for (;;) {
+		ret = qcom_scm_qseecom_app_load(image, req.img_len, req.mdt_len,
+						&response);
+		if (ret == -EINVAL && retry) {
+			retry = false;
+			continue;
+		}
+		if (ret)
+			goto out_free;
+		if (response.result == QSEECOM_LEGACY_RESULT_SUCCESS)
+			break;
+		if (response.result != QSEECOM_LEGACY_RESULT_INCOMPLETE ||
+		    response.resp_type != QSEECOM_LEGACY_RESP_LISTENER_ID) {
+			ret = -EIO;
+			goto out_free;
+		}
+		ret = qseecom_legacy_process_listener(response.data, &response);
+		if (ret)
+			goto out_free;
+	}
+
+	ret = qcom_qseecom_client_add(req.img_name, response.data, req.app_arch,
+				      &client);
+	if (ret)
+		goto out_free;
+	ctx->client = client;
+	req.app_id = client->app_id;
+
+out_free:
+	qcom_tzmem_free(image);
+out_vunmap:
+	dma_buf_vunmap(dmabuf, &map);
+out_put:
+	dma_buf_put(dmabuf);
+	if (ret)
+		return ret;
+out_copy:
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+	return 0;
+}
+
+static int qseecom_legacy_unload_app(struct qseecom_legacy_context *ctx)
+{
+	struct qseecom_client *client = ctx->client;
+	int ret;
+
+	if (!client || !client->dynamic)
+		return 0;
+
+	ret = qcom_scm_qseecom_app_unload(client->app_id);
+	if (ret)
+		return ret;
+	qcom_qseecom_client_remove(client);
+	ctx->client = NULL;
+	return 0;
+}
+
+static int qseecom_legacy_register_listener(struct qseecom_legacy_context *ctx,
+					     unsigned long arg)
+{
+	struct qseecom_register_listener_req req = {};
+	struct qseecom_legacy_listener *listener;
+	struct qseecom_legacy_listener *pos;
+	struct qcom_tzmem_pool *pool;
+	int ret;
+
+	if (ctx->listener)
+		return -EBUSY;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (!req.sb_size || req.sb_size > SZ_1M ||
+	    !access_ok(req.virt_sb_base, req.sb_size))
+		return -EINVAL;
+
+	pool = qcom_qseecom_get_tzmem_pool();
+	if (!pool)
+		return -ENODEV;
+
+	listener = kzalloc_obj(*listener);
+	if (!listener)
+		return -ENOMEM;
+	listener->id = req.listener_id;
+	listener->size = req.sb_size;
+	listener->user_buf = req.virt_sb_base;
+	init_waitqueue_head(&listener->receive_wq);
+	init_waitqueue_head(&listener->response_wq);
+	init_waitqueue_head(&listener->active_wq);
+
+	listener->tz_buf = qcom_tzmem_alloc(pool, listener->size, GFP_KERNEL);
+	if (!listener->tz_buf) {
+		kfree(listener);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	list_for_each_entry(pos, &qseecom_legacy_listeners, node) {
+		if (pos->id == req.listener_id) {
+			mutex_unlock(&qseecom_legacy_listener_lock);
+			qcom_tzmem_free(listener->tz_buf);
+			kfree(listener);
+			return -EBUSY;
+		}
+	}
+
+	ret = qcom_scm_qseecom_listener_register(listener->id, listener->tz_buf,
+						 listener->size);
+	if (ret) {
+		mutex_unlock(&qseecom_legacy_listener_lock);
+		qcom_tzmem_free(listener->tz_buf);
+		kfree(listener);
+		return ret;
+	}
+
+	list_add_tail(&listener->node, &qseecom_legacy_listeners);
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	ctx->listener = listener;
+	return 0;
+}
+
+static int qseecom_legacy_receive_req(struct qseecom_legacy_context *ctx)
+{
+	struct qseecom_legacy_listener *listener = ctx->listener;
+	int ret;
+
+	if (!listener)
+		return -ENXIO;
+
+	ret = wait_event_interruptible(listener->receive_wq,
+				       listener->receive_pending || listener->abort);
+	if (ret)
+		return ret;
+	if (listener->abort)
+		return -ENODEV;
+	if (copy_to_user(listener->user_buf, listener->tz_buf, listener->size))
+		return -EFAULT;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->receive_pending = false;
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	return 0;
+}
+
+static int qseecom_legacy_send_resp(struct qseecom_legacy_context *ctx)
+{
+	struct qseecom_legacy_listener *listener = ctx->listener;
+
+	if (!listener)
+		return -ENXIO;
+	if (copy_from_user(listener->tz_buf, listener->user_buf, listener->size))
+		return -EFAULT;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->response_pending = true;
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	wake_up_interruptible(&listener->response_wq);
+	return 0;
+}
+
+static struct qseecom_legacy_listener *qseecom_legacy_listener_get(u32 id)
+{
+	struct qseecom_legacy_listener *listener;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	list_for_each_entry(listener, &qseecom_legacy_listeners, node) {
+		if (listener->id == id && !listener->abort) {
+			listener->active++;
+			mutex_unlock(&qseecom_legacy_listener_lock);
+			return listener;
+		}
+	}
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	return NULL;
+}
+
+static void qseecom_legacy_listener_put(struct qseecom_legacy_listener *listener)
+{
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->active--;
+	wake_up(&listener->active_wq);
+	mutex_unlock(&qseecom_legacy_listener_lock);
+}
+
+static int qseecom_legacy_process_listener(u64 id,
+		struct qcom_scm_qseecom_response *response)
+{
+	struct qseecom_legacy_listener *listener;
+	u32 status = QSEECOM_LEGACY_RESULT_SUCCESS;
+	bool aborted;
+	int wait_ret;
+	int ret;
+
+	listener = qseecom_legacy_listener_get(id);
+	if (!listener)
+		return -EINVAL;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->receive_pending = true;
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	wake_up_interruptible(&listener->receive_wq);
+
+	wait_ret = wait_event_interruptible(listener->response_wq,
+					    listener->response_pending || listener->abort);
+	if (wait_ret || listener->abort)
+		status = 0xffffffff;
+
+	mutex_lock(&qseecom_legacy_listener_lock);
+	listener->response_pending = false;
+	aborted = listener->abort;
+	mutex_unlock(&qseecom_legacy_listener_lock);
+	ret = qcom_scm_qseecom_listener_response(listener->id, status, response);
+	qseecom_legacy_listener_put(listener);
+
+	if (wait_ret)
+		return wait_ret;
+	if (aborted)
+		return -ENODEV;
+	return ret;
+}
+
+static int qseecom_legacy_send_cmd(struct qseecom_legacy_context *ctx,
+				   unsigned long arg)
+{
+	struct qseecom_send_cmd_req req = {};
+	struct qcom_scm_qseecom_response response;
+	struct qcom_tzmem_pool *pool;
+	void *cmd = NULL;
+	void *rsp = NULL;
+	int ret;
+
+	if (!ctx->client)
+		return -ENXIO;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	if (!req.cmd_req_buf || !req.resp_buf || !req.cmd_req_len || !req.resp_len ||
+	    req.cmd_req_len > SZ_256K || req.resp_len > SZ_256K)
+		return -EINVAL;
+
+	pool = qcom_qseecom_get_tzmem_pool();
+	if (!pool)
+		return -ENODEV;
+
+	cmd = qcom_tzmem_alloc(pool, req.cmd_req_len, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	rsp = qcom_tzmem_alloc(pool, req.resp_len, GFP_KERNEL);
+	if (!rsp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	for (;;) {
+		ret = qcom_scm_qseecom_app_send_with_response(ctx->client->app_id,
+				cmd, req.cmd_req_len, rsp, req.resp_len, &response);
+		if (ret)
+			goto out;
+		if (response.result == QSEECOM_LEGACY_RESULT_SUCCESS)
+			break;
+		if (response.result != QSEECOM_LEGACY_RESULT_INCOMPLETE ||
+		    response.resp_type != QSEECOM_LEGACY_RESP_LISTENER_ID) {
+			ret = -EIO;
+			goto out;
+		}
+		ret = qseecom_legacy_process_listener(response.data, &response);
+		if (ret)
+			goto out;
+	}
+
+	if (copy_to_user(req.resp_buf, rsp, req.resp_len))
+		ret = -EFAULT;
+
+out:
+	if (rsp)
+		qcom_tzmem_free(rsp);
+	if (cmd)
+		qcom_tzmem_free(cmd);
+	return ret;
+}
+
+static long qseecom_legacy_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct qseecom_legacy_context *ctx = file->private_data;
+
+	switch (cmd) {
+	case QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ:
+		return qseecom_legacy_get_version(arg);
+	case QSEECOM_IOCTL_APP_LOADED_QUERY_REQ:
+		return qseecom_legacy_query_app(ctx, arg);
+	case QSEECOM_IOCTL_LOAD_APP_REQ: {
+		int ret;
+
+		mutex_lock(&qseecom_legacy_app_lock);
+		ret = qseecom_legacy_load_app(ctx, arg);
+		mutex_unlock(&qseecom_legacy_app_lock);
+		return ret;
+	}
+	case QSEECOM_IOCTL_SEND_CMD_REQ:
+		return qseecom_legacy_send_cmd(ctx, arg);
+	case QSEECOM_IOCTL_REGISTER_LISTENER_REQ:
+		return qseecom_legacy_register_listener(ctx, arg);
+	case QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ:
+		qseecom_legacy_unregister_listener(ctx);
+		return 0;
+	case QSEECOM_IOCTL_RECEIVE_REQ:
+		return qseecom_legacy_receive_req(ctx);
+	case QSEECOM_IOCTL_SEND_RESP_REQ:
+		return qseecom_legacy_send_resp(ctx);
+	case QSEECOM_IOCTL_SET_MEM_PARAM_REQ:
+	case QSEECOM_IOCTL_PERF_ENABLE_REQ:
+	case QSEECOM_IOCTL_PERF_DISABLE_REQ:
+		return 0;
+	case QSEECOM_IOCTL_UNLOAD_APP_REQ: {
+		int ret;
+
+		mutex_lock(&qseecom_legacy_app_lock);
+		ret = qseecom_legacy_unload_app(ctx);
+		mutex_unlock(&qseecom_legacy_app_lock);
+		return ret;
+	}
+	default:
+		return -EINVAL;
+	}
+}
+
+static const struct file_operations qseecom_legacy_fops = {
+	.owner = THIS_MODULE,
+	.open = qseecom_legacy_open,
+	.release = qseecom_legacy_release,
+	.unlocked_ioctl = qseecom_legacy_ioctl,
+};
+
+static struct miscdevice qseecom_legacy_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "qseecom",
+	.fops = &qseecom_legacy_fops,
+	.mode = 0660,
+};
+
+static int __init qseecom_legacy_init(void)
+{
+	return misc_register(&qseecom_legacy_device);
+}
+module_init(qseecom_legacy_init);
+
+static void __exit qseecom_legacy_exit(void)
+{
+	misc_deregister(&qseecom_legacy_device);
+}
+module_exit(qseecom_legacy_exit);
+
+MODULE_DESCRIPTION("Legacy userspace interface for preloaded Qualcomm QSEE applications");
+MODULE_LICENSE("GPL");

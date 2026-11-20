@@ -11,6 +11,7 @@
 
 #include <linux/auxiliary_bus.h>
 #include <linux/dma-mapping.h>
+#include <linux/list.h>
 #include <linux/types.h>
 
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -22,7 +23,11 @@
  */
 struct qseecom_client {
 	struct auxiliary_device aux_dev;
+	struct list_head node;
+	const char *app_name;
 	u32 app_id;
+	u32 app_arch;
+	bool dynamic;
 };
 
 /**
@@ -50,5 +55,14 @@ static inline int qcom_qseecom_app_send(struct qseecom_client *client,
 {
 	return qcom_scm_qseecom_app_send(client->app_id, req, req_size, rsp, rsp_size);
 }
+
+struct qcom_tzmem_pool;
+
+int qcom_qseecom_client_lookup(const char *app_name, struct qseecom_client **client);
+int qcom_qseecom_client_add(const char *app_name, u32 app_id, u32 app_arch,
+			    struct qseecom_client **client);
+void qcom_qseecom_client_remove(struct qseecom_client *client);
+struct qcom_tzmem_pool *qcom_qseecom_get_tzmem_pool(void);
+struct qcom_tzmem_pool *qcom_qseecom_get_ta_tzmem_pool(void);
 
 #endif /* __QCOM_QSEECOM_H */

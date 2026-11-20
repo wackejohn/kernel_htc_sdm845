@@ -169,11 +169,36 @@ int qcom_scm_shm_bridge_delete(u64 handle);
 
 #ifdef CONFIG_QCOM_QSEECOM
 
+int qcom_scm_qseecom_get_version(u32 *version);
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+struct qcom_scm_qseecom_response {
+	u64 result;
+	u64 resp_type;
+	u64 data;
+};
+
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
+int qcom_scm_qseecom_app_send_with_response(u32 app_id, void *req, size_t req_size,
+					    void *rsp, size_t rsp_size,
+					    struct qcom_scm_qseecom_response *response);
+int qcom_scm_qseecom_listener_register(u32 listener_id, void *sb, size_t sb_size);
+int qcom_scm_qseecom_listener_unregister(u32 listener_id);
+int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
+				       struct qcom_scm_qseecom_response *response);
+int qcom_scm_qseecom_app_load(void *image, size_t image_size, size_t mdt_size,
+			      struct qcom_scm_qseecom_response *response);
+int qcom_scm_qseecom_commonlib_load(void *image, size_t image_size,
+				    size_t mdt_size,
+				    struct qcom_scm_qseecom_response *response);
+int qcom_scm_qseecom_app_unload(u32 app_id);
 
 #else /* CONFIG_QCOM_QSEECOM */
+
+static inline int qcom_scm_qseecom_get_version(u32 *version)
+{
+	return -EINVAL;
+}
 
 static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 {
@@ -183,6 +208,47 @@ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 static inline int qcom_scm_qseecom_app_send(u32 app_id,
 					    void *req, size_t req_size,
 					    void *rsp, size_t rsp_size)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_app_send_with_response(u32 app_id,
+		void *req, size_t req_size, void *rsp, size_t rsp_size,
+		struct qcom_scm_qseecom_response *response)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_listener_register(u32 listener_id,
+						     void *sb, size_t sb_size)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_listener_unregister(u32 listener_id)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
+		struct qcom_scm_qseecom_response *response)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_app_load(void *image, size_t image_size,
+		size_t mdt_size, struct qcom_scm_qseecom_response *response)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_commonlib_load(void *image, size_t image_size,
+		size_t mdt_size, struct qcom_scm_qseecom_response *response)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_app_unload(u32 app_id)
 {
 	return -EINVAL;
 }

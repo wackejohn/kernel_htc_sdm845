@@ -17,3 +17,8 @@ config ASHMEM_RUST
 
 config ASHMEM_C
 	def_bool ASHMEM && !ASHMEM_RUST
+
+config ION_LEGACY
+	bool "Legacy ION userspace interface backed by dma-buf heaps"
+	depends on DMABUF_HEAPS
+	select ANDROID_STAGING

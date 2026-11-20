@@ -31,6 +31,7 @@
 #include <scsi/scsi_driver.h>
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_tcq.h>
+#include <scsi/ufs/ioctl.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
@@ -9648,6 +9649,84 @@ static const struct attribute_group *ufshcd_driver_groups[] = {
 	NULL,
 };
 
+static int ufshcd_query_ioctl(struct ufs_hba *hba, u8 lun, void __user *buffer)
+{
+	struct ufs_ioctl_query_data req;
+	u8 index = 0;
+	u8 *desc = NULL;
+	u32 attr = 0;
+	bool flag = false;
+	void *data;
+	int length = 0;
+	int ret;
+
+	if (copy_from_user(&req, buffer, sizeof(req)))
+		return -EFAULT;
+
+	switch (req.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		if (!req.buf_size)
+			return -EINVAL;
+		if (req.idn == QUERY_DESC_IDN_UNIT) {
+			if (!ufs_is_valid_unit_desc_lun(&hba->dev_info, lun))
+				return -EINVAL;
+			index = lun;
+		}
+		length = min_t(int, req.buf_size, QUERY_DESC_MAX_SIZE);
+		desc = kzalloc(length, GFP_KERNEL);
+		if (!desc)
+			return -ENOMEM;
+		ret = ufshcd_query_descriptor_retry(hba, req.opcode, req.idn,
+						    index, 0, desc, &length);
+		req.buf_size = length;
+		data = desc;
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		if (req.buf_size < sizeof(attr))
+			return -EINVAL;
+		ret = ufshcd_query_attr_retry(hba, req.opcode, req.idn,
+					      index, 0, &attr);
+		req.buf_size = sizeof(attr);
+		data = &attr;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		if (!req.buf_size)
+			return -EINVAL;
+		ret = ufshcd_query_flag_retry(hba, req.opcode, req.idn, index, &flag);
+		req.buf_size = sizeof(flag);
+		data = &flag;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (ret)
+		goto out;
+	if (copy_to_user(buffer, &req, sizeof(req)) ||
+	    copy_to_user(buffer + sizeof(req), data, req.buf_size))
+		ret = -EFAULT;
+out:
+	kfree(desc);
+	return ret;
+}
+
+static int ufshcd_ioctl(struct scsi_device *dev, unsigned int cmd,
+			void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(dev->host);
+	int ret;
+
+	if (cmd != UFS_IOCTL_QUERY)
+		return -ENOIOCTLCMD;
+	if (!buffer)
+		return -EINVAL;
+
+	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_query_ioctl(hba, ufshcd_scsi_to_upiu_lun(dev->lun), buffer);
+	ufshcd_rpm_put_sync(hba);
+	return ret;
+}
+
 static struct ufs_hba_variant_params ufs_hba_vps = {
 	.hba_enable_delay_us		= 1000,
 	.wb_flush_threshold		= UFS_WB_BUF_REMAIN_PERCENT(40),
@@ -9668,6 +9747,7 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.queuecommand		= ufshcd_queuecommand,
 	.queue_reserved_command	= ufshcd_queue_reserved_command,
 	.nr_reserved_cmds	= UFSHCD_NUM_RESERVED,
+	.ioctl			= ufshcd_ioctl,
 	.mq_poll		= ufshcd_poll,
 	.sdev_init		= ufshcd_sdev_init,
 	.sdev_configure		= ufshcd_sdev_configure,

@@ -40,9 +40,11 @@ enum qcom_tzmem_policy {
  * @policy: Pool size growth policy.
  * @increment: Used with policies that allow pool growth.
  * @max_size: Size above which the pool will never grow.
+ * @dev: Optional device used for allocations belonging to this pool.
  */
 struct qcom_tzmem_pool_config {
 	size_t initial_size;
+	struct device *dev;
 	enum qcom_tzmem_policy policy;
 	size_t increment;
 	size_t max_size;

@@ -111,6 +111,7 @@ enum qcom_scm_qseecom_tz_owner {
 enum qcom_scm_qseecom_tz_svc {
 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
 	QSEECOM_TZ_SVC_APP_MGR			= 1,
+	QSEECOM_TZ_SVC_LISTENER			= 2,
 	QSEECOM_TZ_SVC_INFO			= 6,
 };
 
@@ -2142,17 +2143,6 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 		return status;
 	}
 
-	/*
-	 * TODO: Handle incomplete and blocked calls:
-	 *
-	 * Incomplete and blocked calls are not supported yet. Some devices
-	 * and/or commands require those, some don't. Let's warn about them
-	 * prominently in case someone attempts to try these commands with a
-	 * device/command combination that isn't supported yet.
-	 */
-	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
-	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
-
 	return 0;
 }
 
@@ -2165,7 +2155,7 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  *
  * Return: Zero on success, nonzero on failure.
  */
-static int qcom_scm_qseecom_get_version(u32 *version)
+int qcom_scm_qseecom_get_version(u32 *version)
 {
 	struct qcom_scm_desc desc = {};
 	struct qcom_scm_qseecom_resp res = {};
@@ -2185,6 +2175,7 @@ static int qcom_scm_qseecom_get_version(u32 *version)
 	*version = res.result;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_get_version);
 
 /**
  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
@@ -2259,17 +2250,13 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
  *
  * Return: Zero on success, nonzero on failure.
  */
-int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
-			      void *rsp, size_t rsp_size)
+int qcom_scm_qseecom_app_send_with_response(u32 app_id, void *req, size_t req_size,
+					    void *rsp, size_t rsp_size,
+					    struct qcom_scm_qseecom_response *response)
 {
 	struct qcom_scm_qseecom_resp res = {};
 	struct qcom_scm_desc desc = {};
-	phys_addr_t req_phys;
-	phys_addr_t rsp_phys;
 	int status;
-
-	req_phys = qcom_tzmem_to_phys(req);
-	rsp_phys = qcom_tzmem_to_phys(rsp);
 
 	desc.owner = QSEECOM_TZ_OWNER_TZ_APPS;
 	desc.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER;
@@ -2278,22 +2265,195 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 				     QCOM_SCM_RW, QCOM_SCM_VAL,
 				     QCOM_SCM_RW, QCOM_SCM_VAL);
 	desc.args[0] = app_id;
-	desc.args[1] = req_phys;
+	desc.args[1] = qcom_tzmem_to_phys(req);
 	desc.args[2] = req_size;
-	desc.args[3] = rsp_phys;
+	desc.args[3] = qcom_tzmem_to_phys(rsp);
 	desc.args[4] = rsp_size;
 
 	status = qcom_scm_qseecom_call(&desc, &res);
-
 	if (status)
 		return status;
 
-	if (res.result != QSEECOM_RESULT_SUCCESS)
-		return -EIO;
-
+	response->result = res.result;
+	response->resp_type = res.resp_type;
+	response->data = res.data;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send_with_response);
+
+int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+			      void *rsp, size_t rsp_size)
+{
+	struct qcom_scm_qseecom_response response;
+	int ret;
+
+	ret = qcom_scm_qseecom_app_send_with_response(app_id, req, req_size,
+						      rsp, rsp_size, &response);
+	if (ret)
+		return ret;
+
+	return response.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+
+int qcom_scm_qseecom_listener_register(u32 listener_id, void *sb, size_t sb_size)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	u32 cmd = 6;
+	int ret = 0;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW,
+				     QCOM_SCM_VAL);
+	desc.args[0] = listener_id;
+	desc.args[1] = qcom_tzmem_to_phys(sb);
+	desc.args[2] = sb_size;
+
+	for (;;) {
+		desc.cmd = cmd;
+		dev_dbg(__scm->dev, "listener register: id=%u cmd=%u phys=%pa size=%zu\n",
+			 listener_id, cmd, &desc.args[1], sb_size);
+		ret = qcom_scm_qseecom_call(&desc, &res);
+		dev_dbg(__scm->dev, "listener register response: ret=%d result=%llu\n",
+			 ret, res.result);
+		if (!ret && res.result == QSEECOM_RESULT_SUCCESS)
+			return 0;
+		if (cmd == 1)
+			break;
+		cmd = 1;
+	}
+
+	return ret ? ret : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
+
+int qcom_scm_qseecom_listener_unregister(u32 listener_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+	desc.cmd = 2;
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = listener_id;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_unregister);
+
+int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
+				       struct qcom_scm_qseecom_response *response)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+	desc.cmd = 3;
+	desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL);
+	desc.args[0] = listener_id;
+	desc.args[1] = status;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+
+	response->result = res.result;
+	response->resp_type = res.resp_type;
+	response->data = res.data;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_response);
+
+int qcom_scm_qseecom_app_load(void *image, size_t image_size, size_t mdt_size,
+			      struct qcom_scm_qseecom_response *response)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = 1;
+	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL,
+				     QCOM_SCM_VAL);
+	desc.args[0] = mdt_size;
+	desc.args[1] = image_size;
+	desc.args[2] = qcom_tzmem_to_phys(image);
+	dev_dbg(__scm->dev, "image load: cmd=%u phys=%pa size=%zu mdt=%zu\n",
+		 desc.cmd, &desc.args[2], image_size, mdt_size);
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	dev_dbg(__scm->dev, "image load response: cmd=%u ret=%d result=%llu\n",
+		 desc.cmd, ret, res.result);
+	if (ret)
+		return ret;
+
+	response->result = res.result;
+	response->resp_type = res.resp_type;
+	response->data = res.data;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
+
+int qcom_scm_qseecom_commonlib_load(void *image, size_t image_size,
+				    size_t mdt_size,
+				    struct qcom_scm_qseecom_response *response)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = 7;
+	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL,
+				     QCOM_SCM_VAL);
+	desc.args[0] = mdt_size;
+	desc.args[1] = image_size;
+	desc.args[2] = qcom_tzmem_to_phys(image);
+	dev_dbg(__scm->dev, "image load: cmd=%u phys=%pa size=%zu mdt=%zu\n",
+		 desc.cmd, &desc.args[2], image_size, mdt_size);
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	dev_dbg(__scm->dev, "image load response: cmd=%u ret=%d result=%llu\n",
+		 desc.cmd, ret, res.result);
+	if (ret)
+		return ret;
+
+	response->result = res.result;
+	response->resp_type = res.resp_type;
+	response->data = res.data;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_commonlib_load);
+
+int qcom_scm_qseecom_app_unload(u32 app_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = 2;
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = app_id;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_unload);
 
 /*
  * We do not yet support re-entrant calls via the qseecom interface. To prevent
@@ -2312,6 +2472,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "honor,magicbook-art-14-snapdragon" },
 	{ .compatible = "hp,elitebook-ultra-g1q" },
 	{ .compatible = "hp,omnibook-x14" },
+	{ .compatible = "htc,imedugl" },
 	{ .compatible = "huawei,gaokun3" },
 	{ .compatible = "lenovo,flex-5g" },
 	{ .compatible = "lenovo,ideacentre-mini-01q8x10" },

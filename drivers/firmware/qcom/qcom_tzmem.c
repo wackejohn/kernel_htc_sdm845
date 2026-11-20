@@ -26,6 +26,7 @@
 
 struct qcom_tzmem_area {
 	struct list_head list;
+	struct device *dev;
 	void *vaddr;
 	dma_addr_t paddr;
 	size_t size;
@@ -36,6 +37,7 @@ struct qcom_tzmem_pool {
 	struct gen_pool *genpool;
 	struct list_head areas;
 	enum qcom_tzmem_policy policy;
+	struct device *dev;
 	size_t increment;
 	size_t max_size;
 	spinlock_t lock;
@@ -192,6 +194,11 @@ static void qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
 
 #endif /* CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE */
 
+static void qcom_tzmem_area_free(struct qcom_tzmem_area *area)
+{
+	dma_free_coherent(area->dev, area->size, area->vaddr, area->paddr);
+}
+
 static int qcom_tzmem_pool_add_memory(struct qcom_tzmem_pool *pool,
 				      size_t size, gfp_t gfp)
 {
@@ -203,23 +210,22 @@ static int qcom_tzmem_pool_add_memory(struct qcom_tzmem_pool *pool,
 
 	area->size = PAGE_ALIGN(size);
 
-	area->vaddr = dma_alloc_coherent(qcom_tzmem_dev, area->size,
+	area->dev = pool->dev ?: qcom_tzmem_dev;
+	area->vaddr = dma_alloc_coherent(area->dev, area->size,
 					 &area->paddr, gfp);
 	if (!area->vaddr)
 		return -ENOMEM;
 
 	ret = qcom_tzmem_init_area(area);
 	if (ret) {
-		dma_free_coherent(qcom_tzmem_dev, area->size,
-				  area->vaddr, area->paddr);
+		qcom_tzmem_area_free(area);
 		return ret;
 	}
 
 	ret = gen_pool_add_virt(pool->genpool, (unsigned long)area->vaddr,
 				(phys_addr_t)area->paddr, size, -1);
 	if (ret) {
-		dma_free_coherent(qcom_tzmem_dev, area->size,
-				  area->vaddr, area->paddr);
+		qcom_tzmem_area_free(area);
 		return ret;
 	}
 
@@ -273,6 +279,7 @@ qcom_tzmem_pool_new(const struct qcom_tzmem_pool_config *config)
 	gen_pool_set_algo(pool->genpool, gen_pool_best_fit, NULL);
 
 	pool->policy = config->policy;
+	pool->dev = config->dev;
 	pool->increment = config->increment;
 	pool->max_size = config->max_size;
 	INIT_LIST_HEAD(&pool->areas);
@@ -326,8 +333,7 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
 	list_for_each_entry_safe(area, next, &pool->areas, list) {
 		list_del(&area->list);
 		qcom_tzmem_cleanup_area(area);
-		dma_free_coherent(qcom_tzmem_dev, area->size,
-				  area->vaddr, area->paddr);
+		qcom_tzmem_area_free(area);
 		kfree(area);
 	}
 
