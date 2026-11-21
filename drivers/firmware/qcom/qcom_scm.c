@@ -2139,9 +2139,19 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 		res->resp_type, res->data);
 
 	if (status) {
-		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
+		dev_err(__scm->dev,
+			"qseecom: scm call failed: owner=%x svc=%x cmd=%x ret=%d result=%llu type=%llu data=%llu\n",
+			desc->owner, desc->svc, desc->cmd, status, res->result,
+			res->resp_type, res->data);
 		return status;
 	}
+	if (res->result != QSEECOM_RESULT_SUCCESS &&
+	    res->result != QSEECOM_RESULT_INCOMPLETE &&
+	    res->result != QSEECOM_RESULT_BLOCKED_ON_LISTENER)
+		dev_err(__scm->dev,
+			"qseecom: unexpected response: owner=%x svc=%x cmd=%x result=%llu type=%llu data=%llu\n",
+			desc->owner, desc->svc, desc->cmd, res->result,
+			res->resp_type, res->data);
 
 	return 0;
 }
@@ -2318,6 +2328,11 @@ int qcom_scm_qseecom_listener_register(u32 listener_id, void *sb, size_t sb_size
 		ret = qcom_scm_qseecom_call(&desc, &res);
 		dev_dbg(__scm->dev, "listener register response: ret=%d result=%llu\n",
 			 ret, res.result);
+		if (ret || res.result != QSEECOM_RESULT_SUCCESS)
+			dev_err(__scm->dev,
+				"listener register failed: id=%u cmd=%u ret=%d result=%llu type=%llu data=%llu\n",
+				listener_id, cmd, ret, res.result, res.resp_type,
+				res.data);
 		if (!ret && res.result == QSEECOM_RESULT_SUCCESS)
 			return 0;
 		if (cmd == 1)
@@ -2372,6 +2387,30 @@ int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_response);
+
+int qcom_scm_qseecom_continue_blocked_request(u32 app_id,
+				      struct qcom_scm_qseecom_response *response)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+	desc.cmd = 4;
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = app_id;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+
+	response->result = res.result;
+	response->resp_type = res.resp_type;
+	response->data = res.data;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_continue_blocked_request);
 
 int qcom_scm_qseecom_app_load(void *image, size_t image_size, size_t mdt_size,
 			      struct qcom_scm_qseecom_response *response)

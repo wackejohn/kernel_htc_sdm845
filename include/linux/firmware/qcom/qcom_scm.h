@@ -186,6 +186,8 @@ int qcom_scm_qseecom_listener_register(u32 listener_id, void *sb, size_t sb_size
 int qcom_scm_qseecom_listener_unregister(u32 listener_id);
 int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
 				       struct qcom_scm_qseecom_response *response);
+int qcom_scm_qseecom_continue_blocked_request(u32 app_id,
+				       struct qcom_scm_qseecom_response *response);
 int qcom_scm_qseecom_app_load(void *image, size_t image_size, size_t mdt_size,
 			      struct qcom_scm_qseecom_response *response);
 int qcom_scm_qseecom_commonlib_load(void *image, size_t image_size,
@@ -231,6 +233,12 @@ static inline int qcom_scm_qseecom_listener_unregister(u32 listener_id)
 }
 
 static inline int qcom_scm_qseecom_listener_response(u32 listener_id, u32 status,
+		struct qcom_scm_qseecom_response *response)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_continue_blocked_request(u32 app_id,
 		struct qcom_scm_qseecom_response *response)
 {
 	return -EINVAL;
