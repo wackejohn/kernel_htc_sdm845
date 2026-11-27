@@ -6,7 +6,97 @@
 #include <linux/of.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6cvs.h"
+#include "q6mvm.h"
 #include "q6voice-common.h"
+
+#define VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION	0x00011140
+#define VSS_IVOLUME_CMD_MUTE_V2				0x0001138B
+#define VSS_IVOLUME_DIRECTION_TX			0
+#define VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011369
+#define VSS_ISTREAM_CMD_DEREGISTER_CALIBRATION_DATA	0x0001127A
+#define MAX_COL_INFO_SIZE				324
+
+struct vss_istream_cmd_register_calibration_data_v2_cmd {
+	struct apr_hdr hdr;
+	u32 cal_mem_handle;
+	u32 cal_mem_address_lsw;
+	u32 cal_mem_address_msw;
+	u32 cal_mem_size;
+	u8 column_info[MAX_COL_INFO_SIZE];
+} __packed;
+
+struct vss_istream_cmd_create_passive_control_session_cmd {
+	struct apr_hdr hdr;
+	char name[20];
+} __packed;
+
+struct vss_ivolume_cmd_mute_v2_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
+struct q6voice_session *q6cvs_session_create(enum q6voice_path_type path)
+{
+	struct vss_istream_cmd_create_passive_control_session_cmd cmd = { };
+	const char *session_name;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
+
+	session_name = q6mvm_session_name(path);
+	if (session_name)
+		strscpy(cmd.name, session_name, sizeof(cmd.name));
+
+	return q6voice_session_create(Q6VOICE_SERVICE_CVS, path, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_session_create);
+
+int q6cvs_set_tx_mute(struct q6voice_session *cvs, bool mute)
+{
+	struct vss_ivolume_cmd_mute_v2_cmd cmd = { };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2;
+	cmd.direction = VSS_IVOLUME_DIRECTION_TX;
+	cmd.mute_flag = mute;
+	cmd.ramp_duration_ms = 500;
+
+	return q6voice_common_send(cvs, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_set_tx_mute);
+
+int q6cvs_register_cal(struct q6voice_session *cvs, const struct q6voice_cal_mem *mem,
+		       const u8 *column_info, size_t column_size)
+{
+	struct vss_istream_cmd_register_calibration_data_v2_cmd cmd = { };
+
+	if (!mem->data || column_size > MAX_COL_INFO_SIZE)
+		return -EINVAL;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2;
+	cmd.cal_mem_handle = mem->handle;
+	cmd.cal_mem_address_lsw = lower_32_bits(mem->data_addr);
+	cmd.cal_mem_address_msw = upper_32_bits(mem->data_addr);
+	cmd.cal_mem_size = mem->size;
+	memcpy(cmd.column_info, column_info, column_size);
+
+	return q6voice_common_send(cvs, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_register_cal);
+
+int q6cvs_deregister_cal(struct q6voice_session *cvs)
+{
+	struct apr_pkt cmd = { };
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_ISTREAM_CMD_DEREGISTER_CALIBRATION_DATA;
+
+	return q6voice_common_send(cvs, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvs_deregister_cal);
 
 static int q6cvs_probe(struct apr_device *adev)
 {

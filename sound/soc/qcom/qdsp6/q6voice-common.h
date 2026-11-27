@@ -21,6 +21,7 @@ struct q6voice_session {
 
 	u16 port;
 	u16 handle;
+	u32 map_handle;
 
 	wait_queue_head_t wait;
 

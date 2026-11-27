@@ -6,6 +6,7 @@
 #include <linux/of.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6cvp.h"
+#include "q6mvm.h"
 #include "q6voice-common.h"
 
 #define VSS_IVOCPROC_DIRECTION_RX	0
@@ -34,6 +35,30 @@
 #define VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT		0x00013198
 
 #define VSS_ICOMMON_CMD_SET_PARAM_V2			0x0001133D
+#define VSS_IVOLUME_CMD_MUTE_V2				0x0001138B
+#define VSS_IVOLUME_DIRECTION_TX			0
+#define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG		0x00011371
+#define VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG	0x00011372
+#define VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011373
+#define VSS_IVOCPROC_CMD_DEREGISTER_CALIBRATION_DATA	0x00011276
+#define MAX_COL_INFO_SIZE				324
+
+struct vss_ivocproc_cmd_register_device_config_cmd {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
+
+struct vss_ivocproc_cmd_register_calibration_data_v2_cmd {
+	struct apr_hdr hdr;
+	u32 cal_mem_handle;
+	u32 cal_mem_address_lsw;
+	u32 cal_mem_address_msw;
+	u32 cal_mem_size;
+	u8 column_info[MAX_COL_INFO_SIZE];
+} __packed;
 
 #define VSS_MODULE_CVD_GENERIC				0x0001316E
 
@@ -49,6 +74,7 @@
 #define VOC_SET_MEDIA_FORMAT_PARAM_TOKEN		2
 
 #define VSS_NUM_CHANNELS_MAX 8
+#define PCM_CHANNEL_FC 3
 
 struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	struct apr_hdr hdr;
@@ -109,6 +135,13 @@ struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	 * with passive controllers (optional).
 	 */
 	char name[20];
+} __packed;
+
+struct vss_ivolume_cmd_mute_v2_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
 } __packed;
 
 struct vss_param_endpoint_media_format_info {
@@ -190,7 +223,7 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 					     u16 tx_port, u16 rx_port,
 					     u32 tx_topo, u32 rx_topo)
 {
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = { };
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2;
@@ -217,7 +250,7 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 	 * According to downstream, the v3 parameters are the exact same, with
 	 * the only difference being the opcode.
 	 */
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = { };
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3;
@@ -238,7 +271,8 @@ EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
 
 int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_icommon_cmd_set_param_v2_cmd cmd = { };
+	int ret;
 
 	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
 				    param_data.channel_info)
@@ -261,7 +295,7 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 		cmd.param_data.channel_info.num_channels = 2;
 
 	cmd.param_data.channel_info.bits_per_sample = 16;
-	cmd.param_data.channel_info.channel_mapping[0] = 1;
+	cmd.param_data.channel_info.channel_mapping[0] = is_tx ? PCM_CHANNEL_FC : 1;
 
 	if (is_tx)
 		cmd.param_data.channel_info.channel_mapping[1] = 0;
@@ -275,13 +309,19 @@ int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 	cmd.param_data.channel_info.channel_mapping[6] = 0;
 	cmd.param_data.channel_info.channel_mapping[7] = 0;
 
-	return q6voice_common_send(cvp, &cmd.hdr);
+	ret = q6voice_common_send(cvp, &cmd.hdr);
+	if (ret)
+		dev_err(cvp->dev, "failed to set %s channel info: %d\n",
+			is_tx ? "tx" : "rx", ret);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_channel_info);
 
 int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_icommon_cmd_set_param_v2_cmd cmd = { };
+	int ret;
 
 	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
 				    param_data.media_format_info)
@@ -307,7 +347,7 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
 
 	cmd.param_data.media_format_info.bits_per_sample = 16;
 	cmd.param_data.media_format_info.sample_rate = 48000;
-	cmd.param_data.media_format_info.channel_mapping[0] = 1;
+	cmd.param_data.media_format_info.channel_mapping[0] = is_tx ? PCM_CHANNEL_FC : 1;
 
 	if (is_tx)
 		cmd.param_data.media_format_info.channel_mapping[1] = 0;
@@ -321,13 +361,18 @@ int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx
 	cmd.param_data.media_format_info.channel_mapping[6] = 0;
 	cmd.param_data.media_format_info.channel_mapping[7] = 0;
 
-	return q6voice_common_send(cvp, &cmd.hdr);
+	ret = q6voice_common_send(cvp, &cmd.hdr);
+	if (ret)
+		dev_err(cvp->dev, "failed to set %s endpoint media format: %d\n",
+			is_tx ? "tx" : "rx", ret);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
 
 int q6cvp_send_mfc_config(struct q6voice_session *cvp)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_icommon_cmd_set_param_v2_cmd cmd = { };
 	int ret;
 
 	memset(&cmd, 0, sizeof(cmd));
@@ -355,8 +400,10 @@ int q6cvp_send_mfc_config(struct q6voice_session *cvp)
 	cmd.param_data.ch_mixer_info.reserved = 0;
 
 	ret = q6voice_common_send(cvp, &cmd.hdr);
-	if (ret)
+	if (ret) {
+		dev_err(cvp->dev, "failed to configure rx channel mixer: %d\n", ret);
 		return ret;
+	}
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
@@ -378,13 +425,17 @@ int q6cvp_send_mfc_config(struct q6voice_session *cvp)
 	cmd.param_data.mfc_config_info.channel_type[0] = 1;
 	cmd.param_data.mfc_config_info.channel_type[1] = 2;
 
-	return q6voice_common_send(cvp, &cmd.hdr);
+	ret = q6voice_common_send(cvp, &cmd.hdr);
+	if (ret)
+		dev_err(cvp->dev, "failed to configure rx mfc: %d\n", ret);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_mfc_config);
 
 int q6cvp_topology_commit(struct q6voice_session *cvp)
 {
-	struct apr_pkt cmd;
+	struct apr_pkt cmd = { };
 
 	cmd.hdr.pkt_size = APR_HDR_SIZE;
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT;
@@ -395,7 +446,7 @@ EXPORT_SYMBOL_GPL(q6cvp_topology_commit);
 
 int q6cvp_enable(struct q6voice_session *cvp, bool state)
 {
-	struct apr_pkt cmd;
+	struct apr_pkt cmd = { };
 
 	cmd.hdr.pkt_size = APR_HDR_SIZE;
 	cmd.hdr.opcode = state ? VSS_IVOCPROC_CMD_ENABLE : VSS_IVOCPROC_CMD_DISABLE;
@@ -403,6 +454,80 @@ int q6cvp_enable(struct q6voice_session *cvp, bool state)
 	return q6voice_common_send(cvp, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6cvp_enable);
+
+int q6cvp_set_tx_mute(struct q6voice_session *cvp, bool mute)
+{
+	struct vss_ivolume_cmd_mute_v2_cmd cmd = { };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2;
+	cmd.direction = VSS_IVOLUME_DIRECTION_TX;
+	cmd.mute_flag = mute;
+	cmd.ramp_duration_ms = 500;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_tx_mute);
+
+int q6cvp_register_cal(struct q6voice_session *cvp, const struct q6voice_cal_mem *mem,
+		       const u8 *column_info, size_t column_size)
+{
+	struct vss_ivocproc_cmd_register_calibration_data_v2_cmd cmd = { };
+
+	if (!mem->data || column_size > MAX_COL_INFO_SIZE)
+		return -EINVAL;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2;
+	cmd.cal_mem_handle = mem->handle;
+	cmd.cal_mem_address_lsw = lower_32_bits(mem->data_addr);
+	cmd.cal_mem_address_msw = upper_32_bits(mem->data_addr);
+	cmd.cal_mem_size = mem->size;
+	memcpy(cmd.column_info, column_info, column_size);
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_cal);
+
+int q6cvp_register_dev_cfg(struct q6voice_session *cvp, const struct q6voice_cal_mem *mem)
+{
+	struct vss_ivocproc_cmd_register_device_config_cmd cmd = { };
+
+	if (!mem->data)
+		return -EINVAL;
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG;
+	cmd.mem_handle = mem->handle;
+	cmd.mem_address_lsw = lower_32_bits(mem->data_addr);
+	cmd.mem_address_msw = upper_32_bits(mem->data_addr);
+	cmd.mem_size = mem->size;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_dev_cfg);
+
+int q6cvp_deregister_cal(struct q6voice_session *cvp)
+{
+	struct apr_pkt cmd = { };
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_DEREGISTER_CALIBRATION_DATA;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_cal);
+
+int q6cvp_deregister_dev_cfg(struct q6voice_session *cvp)
+{
+	struct apr_pkt cmd = { };
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_dev_cfg);
 
 static int q6cvp_probe(struct apr_device *adev)
 {

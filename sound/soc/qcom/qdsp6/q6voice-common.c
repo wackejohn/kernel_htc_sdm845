@@ -8,6 +8,8 @@
 #include "q6voice-common.h"
 
 #define APRV2_IBASIC_CMD_DESTROY_SESSION	0x0001003C
+#define VSS_IMEMORY_CMD_MAP_PHYSICAL		0x00011334
+#define VSS_IMEMORY_RSP_MAP				0x00011336
 
 #define TIMEOUT_MS	300
 
@@ -166,6 +168,22 @@ static void q6voice_session_callback(struct q6voice_session *s,
 {
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
+
+	if (data->hdr.opcode == VSS_IMEMORY_RSP_MAP) {
+		spin_lock_irqsave(&s->lock, flags);
+		if (s->expected_opcode != VSS_IMEMORY_CMD_MAP_PHYSICAL) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			dev_warn(s->dev, "unexpected memory map reply\n");
+			return;
+		}
+		if (data->payload_size >= sizeof(u32))
+			s->map_handle = *((u32 *)data->payload);
+		s->result = s->map_handle ? 0 : -EIO;
+		s->expected_opcode = 0;
+		spin_unlock_irqrestore(&s->lock, flags);
+		wake_up(&s->wait);
+		return;
+	}
 
 	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
 		return; /* Not handled here */
