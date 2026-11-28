@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/list.h>
@@ -2794,6 +2795,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	usb_gadget_set_state(dwc->gadget, USB_STATE_NOTATTACHED);
+	pm_relax(dwc->dev);
 
 	return ret;
 }
@@ -4165,6 +4167,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	usb_gadget_set_state(dwc->gadget, USB_STATE_NOTATTACHED);
 
 	dwc3_ep0_reset_state(dwc);
+	pm_relax(dwc->dev);
 
 	/*
 	 * Request PM idle to address condition where usage count is
@@ -4241,6 +4244,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 */
 	dwc3_stop_active_transfers(dwc);
 	dwc->connected = true;
+	pm_stay_awake(dwc->dev);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4393,6 +4397,8 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 		return;
 	}
 
+	pm_stay_awake(dwc->dev);
+
 	/*
 	 * Configure PHY via GUSB3PIPECTLn if required.
 	 *
@@ -4405,6 +4411,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	pm_stay_awake(dwc->dev);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4506,6 +4513,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 			dwc3_gadget_enable_linksts_evts(dwc, false);
 			dwc3_resume_gadget(dwc);
 			dwc->suspended = false;
+			pm_stay_awake(dwc->dev);
 		}
 		break;
 	case DWC3_LINK_STATE_U1:
@@ -4513,11 +4521,15 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 			dwc3_suspend_gadget(dwc);
 		break;
 	case DWC3_LINK_STATE_U2:
+		dwc3_suspend_gadget(dwc);
+		break;
 	case DWC3_LINK_STATE_U3:
 		dwc3_suspend_gadget(dwc);
+		pm_relax(dwc->dev);
 		break;
 	case DWC3_LINK_STATE_RESUME:
 		dwc3_resume_gadget(dwc);
+		pm_stay_awake(dwc->dev);
 		break;
 	default:
 		/* do nothing */
@@ -4547,6 +4559,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
 		dwc3_suspend_gadget(dwc);
+		pm_relax(dwc->dev);
 	}
 
 	dwc->link_state = next;
@@ -4976,6 +4989,7 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	if (!dwc->gadget)
 		return;
 
+	pm_relax(dwc->dev);
 	cancel_work_sync(&dwc->err_recovery_work);
 	mutex_destroy(&dwc->connect_mutex);
 	dwc3_enable_susphy(dwc, true);

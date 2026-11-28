@@ -1074,6 +1074,7 @@
 /* 核心控制器与物理层配置 */
 &usb_1 {
 	status = "okay";
+	wakeup-source;
 };
 
 /*
