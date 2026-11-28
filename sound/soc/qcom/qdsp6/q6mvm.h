@@ -8,10 +8,12 @@
 struct q6voice_session;
 
 struct q6voice_cal_mem {
+	struct device *dma_dev;
 	void *data;
 	dma_addr_t data_addr;
 	void *table;
 	dma_addr_t table_addr;
+	u64 sid_bits;
 	size_t size;
 	size_t map_size;
 	u32 handle;

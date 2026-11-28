@@ -7,6 +7,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include "q6afe.h"
@@ -17,6 +18,7 @@
 
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
+#define SID_MASK_DEFAULT				0xF
 
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
@@ -40,6 +42,7 @@ struct q6voice_path {
 struct q6voice {
 	struct device *dev;
 	bool cvd_v2_3;
+	s64 sid;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -57,8 +60,11 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	struct q6voice_session *cvp;
 
 	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
-	if (cvp == NULL)
-		return NULL;
+	if (IS_ERR_OR_NULL(cvp))
+		return cvp;
+
+	dev_err(cvp->dev, "cvp v3: path=%d tx_port=%#x rx_port=%#x tx_topo=%#x rx_topo=%#x\n",
+		type, tx_port, rx_port, tx_topo, rx_topo);
 
 	q6cvp_send_channel_info(cvp, false);
 	q6cvp_send_channel_info(cvp, true);
@@ -72,23 +78,30 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	return cvp;
 }
 
-static int q6voice_load_cal_mem(struct q6voice_session *mvm,
+static int q6voice_load_cal_mem(struct q6voice *v, struct q6voice_session *mvm,
 				struct q6voice_cal_mem *mem, const char *name)
 {
 	const struct firmware *fw;
+	struct device *dma_dev = v->dev;
 	int ret;
 
-	ret = dma_set_mask_and_coherent(mvm->dev, DMA_BIT_MASK(64));
-	if (ret)
+	ret = dma_set_mask_and_coherent(dma_dev, DMA_BIT_MASK(32));
+	if (ret) {
+		dev_err(dma_dev, "failed to set dma mask: %d\n", ret);
 		return ret;
+	}
 
-	ret = request_firmware(&fw, name, mvm->dev);
-	if (ret)
+	ret = request_firmware(&fw, name, dma_dev);
+	if (ret) {
+		dev_err(dma_dev, "failed to load firmware %s: %d\n", name, ret);
 		return ret;
+	}
 
+	mem->dma_dev = dma_dev;
+	mem->sid_bits = (v->sid >= 0) ? ((u64)v->sid << 32) : 0;
 	mem->size = fw->size;
 	mem->map_size = PAGE_ALIGN(fw->size);
-	mem->data = dma_alloc_coherent(mvm->dev, mem->map_size, &mem->data_addr,
+	mem->data = dma_alloc_coherent(dma_dev, mem->map_size, &mem->data_addr,
 				       GFP_KERNEL);
 	if (!mem->data) {
 		release_firmware(fw);
@@ -103,13 +116,15 @@ static int q6voice_load_cal_mem(struct q6voice_session *mvm,
 static void q6voice_free_cal_mem(struct q6voice_session *mvm,
 				 struct q6voice_cal_mem *mem)
 {
+	struct device *dma_dev = mem->dma_dev ? mem->dma_dev : mvm->dev;
+
 	q6mvm_unmap_cal_mem(mvm, mem);
 	if (mem->data)
-		dma_free_coherent(mvm->dev, mem->map_size, mem->data, mem->data_addr);
+		dma_free_coherent(dma_dev, mem->map_size, mem->data, mem->data_addr);
 	memset(mem, 0, sizeof(*mem));
 }
 
-static int q6voice_init_calibration(struct q6voice_path *p)
+static int __maybe_unused q6voice_init_calibration(struct q6voice_path *p)
 {
 	struct q6voice_path_runtime *runtime = p->runtime;
 	struct q6voice_session *mvm = runtime->sessions[Q6VOICE_SERVICE_MVM];
@@ -121,11 +136,11 @@ static int q6voice_init_calibration(struct q6voice_path *p)
 	if (runtime->cal_ready)
 		return 0;
 
-	ret = q6voice_load_cal_mem(mvm, &runtime->static_mem,
+	ret = q6voice_load_cal_mem(p->v, mvm, &runtime->static_mem,
 				   "ime/vocproc-static.bin");
 	if (ret)
 		return ret;
-	ret = q6voice_load_cal_mem(mvm, &runtime->devcfg_mem,
+	ret = q6voice_load_cal_mem(p->v, mvm, &runtime->devcfg_mem,
 				   "ime/vocproc-devcfg.bin");
 	if (ret)
 		goto err;
@@ -213,10 +228,17 @@ static int q6voice_path_start(struct q6voice_path *p)
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	}
 
-	ret = q6voice_init_calibration(p);
-	if (ret) {
-		dev_err(dev, "failed to initialize voice calibration: %d\n", ret);
-		return ret;
+	if (p->v->sid >= 0 && !p->runtime->cal_ready) {
+		ret = q6voice_load_cal_mem(p->v, mvm, &p->runtime->devcfg_mem,
+					   "ime/vocproc-devcfg.bin");
+		if (!ret)
+			ret = q6cvp_register_dev_cfg(cvp, &p->runtime->devcfg_mem);
+		if (!ret)
+			p->runtime->cal_ready = true;
+		else {
+			q6voice_free_cal_mem(mvm, &p->runtime->devcfg_mem);
+			dev_warn(dev, "voice devcfg registration failed (non-fatal): %d\n", ret);
+		}
 	}
 
 	ret = q6cvp_enable(cvp, true);
@@ -230,6 +252,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 		dev_err(dev, "failed to attach cvp to mvm: %d\n", ret);
 		goto attach_err;
 	}
+
+	ret = q6cvs_set_sidetone(cvs, false);
+	if (ret)
+		dev_warn(dev, "failed to disable cvs sidetone: %d\n", ret);
 
 	ret = q6cvs_set_tx_mute(cvs, false);
 	if (ret)
@@ -322,8 +348,8 @@ static void q6voice_path_destroy(struct q6voice_path *p)
 	enum q6voice_service_type svc;
 
 	if (runtime->cal_ready) {
-		q6cvs_deregister_cal(runtime->sessions[Q6VOICE_SERVICE_CVS]);
-		q6cvp_deregister_cal(runtime->sessions[Q6VOICE_SERVICE_CVP]);
+		if (runtime->static_mem.data)
+			q6cvp_deregister_cal(runtime->sessions[Q6VOICE_SERVICE_CVP]);
 		q6cvp_deregister_dev_cfg(runtime->sessions[Q6VOICE_SERVICE_CVP]);
 	}
 	q6voice_free_cal_mem(runtime->sessions[Q6VOICE_SERVICE_MVM],
@@ -388,6 +414,7 @@ static void q6voice_free(void *data)
 
 struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 {
+	struct of_phandle_args args;
 	struct q6voice *v;
 	enum q6voice_path_type path;
 	int ret;
@@ -398,6 +425,12 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 
 	v->dev = dev;
 	v->cvd_v2_3 = cvd_v2_3;
+	if (of_parse_phandle_with_fixed_args(dev->of_node, "iommus", 1, 0, &args) == 0) {
+		v->sid = args.args[0] & SID_MASK_DEFAULT;
+		of_node_put(args.np);
+	} else {
+		v->sid = -1;
+	}
 
 	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
 		struct q6voice_path *p = &v->paths[path];

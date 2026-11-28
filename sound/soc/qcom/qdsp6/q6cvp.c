@@ -35,8 +35,10 @@
 #define VSS_IVOCPROC_CMD_TOPOLOGY_COMMIT		0x00013198
 
 #define VSS_ICOMMON_CMD_SET_PARAM_V2			0x0001133D
+#define VSS_IVOLUME_CMD_SET_STEP			0x000112C2
 #define VSS_IVOLUME_CMD_MUTE_V2				0x0001138B
 #define VSS_IVOLUME_DIRECTION_TX			0
+#define VSS_IVOLUME_DIRECTION_RX			1
 #define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG		0x00011371
 #define VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG	0x00011372
 #define VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011373
@@ -141,6 +143,13 @@ struct vss_ivolume_cmd_mute_v2_cmd {
 	struct apr_hdr hdr;
 	u16 direction;
 	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
+struct vss_ivolume_cmd_set_step_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u32 value;
 	u16 ramp_duration_ms;
 } __packed;
 
@@ -469,19 +478,35 @@ int q6cvp_set_tx_mute(struct q6voice_session *cvp, bool mute)
 }
 EXPORT_SYMBOL_GPL(q6cvp_set_tx_mute);
 
+int q6cvp_set_rx_vol_step(struct q6voice_session *cvp, u32 step)
+{
+	struct vss_ivolume_cmd_set_step_cmd cmd = { };
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_SET_STEP;
+	cmd.direction = VSS_IVOLUME_DIRECTION_RX;
+	cmd.value = step;
+	cmd.ramp_duration_ms = 20;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_rx_vol_step);
+
 int q6cvp_register_cal(struct q6voice_session *cvp, const struct q6voice_cal_mem *mem,
 		       const u8 *column_info, size_t column_size)
 {
 	struct vss_ivocproc_cmd_register_calibration_data_v2_cmd cmd = { };
+	u64 iova;
 
 	if (!mem->data || column_size > MAX_COL_INFO_SIZE)
 		return -EINVAL;
 
+	iova = mem->data_addr | mem->sid_bits;
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2;
 	cmd.cal_mem_handle = mem->handle;
-	cmd.cal_mem_address_lsw = lower_32_bits(mem->data_addr);
-	cmd.cal_mem_address_msw = upper_32_bits(mem->data_addr);
+	cmd.cal_mem_address_lsw = lower_32_bits(iova);
+	cmd.cal_mem_address_msw = upper_32_bits(iova);
 	cmd.cal_mem_size = mem->size;
 	memcpy(cmd.column_info, column_info, column_size);
 
@@ -492,15 +517,17 @@ EXPORT_SYMBOL_GPL(q6cvp_register_cal);
 int q6cvp_register_dev_cfg(struct q6voice_session *cvp, const struct q6voice_cal_mem *mem)
 {
 	struct vss_ivocproc_cmd_register_device_config_cmd cmd = { };
+	u64 iova;
 
 	if (!mem->data)
 		return -EINVAL;
 
+	iova = mem->data_addr | mem->sid_bits;
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG;
 	cmd.mem_handle = mem->handle;
-	cmd.mem_address_lsw = lower_32_bits(mem->data_addr);
-	cmd.mem_address_msw = upper_32_bits(mem->data_addr);
+	cmd.mem_address_lsw = lower_32_bits(iova);
+	cmd.mem_address_msw = upper_32_bits(iova);
 	cmd.mem_size = mem->size;
 
 	return q6voice_common_send(cvp, &cmd.hdr);

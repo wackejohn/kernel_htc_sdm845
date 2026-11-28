@@ -162,25 +162,29 @@ EXPORT_SYMBOL_GPL(q6mvm_start);
 int q6mvm_map_cal_mem(struct q6voice_session *mvm, struct q6voice_cal_mem *mem)
 {
 	struct vss_imemory_cmd_map_physical cmd = { };
+	struct device *dma_dev = mem->dma_dev ? mem->dma_dev : mvm->dev;
 	struct vss_imemory_table *table;
+	u64 data_iova, table_iova;
 	int ret;
 
 	if (!mem->data || !mem->map_size)
 		return -EINVAL;
 
-	table = dma_alloc_coherent(mvm->dev, sizeof(*table), &mem->table_addr,
+	table = dma_alloc_coherent(dma_dev, sizeof(*table), &mem->table_addr,
 				   GFP_KERNEL);
 	if (!table)
 		return -ENOMEM;
 	mem->table = table;
 
-	table->blocks[0].mem_address = mem->data_addr;
+	data_iova = mem->data_addr | mem->sid_bits;
+	table_iova = mem->table_addr | mem->sid_bits;
+	table->blocks[0].mem_address = data_iova;
 	table->blocks[0].mem_size = mem->map_size;
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IMEMORY_CMD_MAP_PHYSICAL;
-	cmd.table_descriptor.mem_address_lsw = lower_32_bits(mem->table_addr);
-	cmd.table_descriptor.mem_address_msw = upper_32_bits(mem->table_addr);
+	cmd.table_descriptor.mem_address_lsw = lower_32_bits(table_iova);
+	cmd.table_descriptor.mem_address_msw = upper_32_bits(table_iova);
 	cmd.table_descriptor.mem_size = sizeof(*table);
 	cmd.is_cached = true;
 	cmd.cache_line_size = 128;
@@ -191,7 +195,7 @@ int q6mvm_map_cal_mem(struct q6voice_session *mvm, struct q6voice_cal_mem *mem)
 
 	ret = q6voice_common_send(mvm, &cmd.hdr);
 	if (ret || !mvm->map_handle) {
-		dma_free_coherent(mvm->dev, sizeof(*table), table, mem->table_addr);
+		dma_free_coherent(dma_dev, sizeof(*table), table, mem->table_addr);
 		mem->table = NULL;
 		return ret ? ret : -EIO;
 	}
@@ -204,6 +208,7 @@ EXPORT_SYMBOL_GPL(q6mvm_map_cal_mem);
 void q6mvm_unmap_cal_mem(struct q6voice_session *mvm, struct q6voice_cal_mem *mem)
 {
 	struct vss_imemory_cmd_unmap cmd = { };
+	struct device *dma_dev = mem->dma_dev ? mem->dma_dev : mvm->dev;
 	int ret;
 
 	if (mem->handle) {
@@ -215,7 +220,7 @@ void q6mvm_unmap_cal_mem(struct q6voice_session *mvm, struct q6voice_cal_mem *me
 			dev_err(mvm->dev, "failed to unmap calibration memory: %d\n", ret);
 	}
 	if (mem->table)
-		dma_free_coherent(mvm->dev, sizeof(*mem->table), mem->table,
+		dma_free_coherent(dma_dev, sizeof(*mem->table), mem->table,
 				  mem->table_addr);
 	mem->table = NULL;
 	mem->handle = 0;
