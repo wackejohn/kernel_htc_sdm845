@@ -628,6 +628,149 @@ out:
 	return ret;
 }
 
+static int qseecom_legacy_send_modfd_cmd(struct qseecom_legacy_context *ctx,
+					 unsigned long arg, bool is_64)
+{
+	struct qseecom_send_modfd_cmd_req req = {};
+	struct qcom_scm_qseecom_response response;
+	struct qcom_tzmem_pool *pool;
+	struct qcom_tzmem_pool *ion_pool;
+	struct dma_buf *dmabufs[MAX_ION_FD] = {};
+	struct iosys_map maps[MAX_ION_FD] = {};
+	void *tz_ions[MAX_ION_FD] = {};
+	void *cmd = NULL;
+	void *rsp = NULL;
+	size_t addr_sz = is_64 ? sizeof(u64) : sizeof(u32);
+	int i, ret;
+
+	if (!ctx->client)
+		return -ENXIO;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	if (!req.cmd_req_buf || !req.resp_buf || !req.cmd_req_len || !req.resp_len ||
+	    req.cmd_req_len > SZ_256K || req.resp_len > SZ_256K)
+		return -EINVAL;
+
+	pool = qcom_qseecom_get_tzmem_pool();
+	ion_pool = qcom_qseecom_get_ta_tzmem_pool();
+	if (!pool || !ion_pool)
+		return -ENODEV;
+
+	cmd = qcom_tzmem_alloc(pool, req.cmd_req_len, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+
+	rsp = qcom_tzmem_alloc(pool, req.resp_len, GFP_KERNEL);
+	if (!rsp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	for (i = 0; i < MAX_ION_FD; i++) {
+		int fd = req.ifd_data[i].fd;
+		u32 off = req.ifd_data[i].cmd_buf_offset;
+		phys_addr_t phys;
+
+		if (fd <= 0)
+			continue;
+
+		if (off > req.cmd_req_len || req.cmd_req_len - off < addr_sz) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		dmabufs[i] = dma_buf_get(fd);
+		if (IS_ERR(dmabufs[i])) {
+			ret = PTR_ERR(dmabufs[i]);
+			dmabufs[i] = NULL;
+			goto out;
+		}
+
+		if (!dmabufs[i]->size || dmabufs[i]->size > SZ_8M) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		ret = dma_buf_begin_cpu_access(dmabufs[i], DMA_BIDIRECTIONAL);
+		if (ret)
+			goto out;
+
+		ret = dma_buf_vmap(dmabufs[i], &maps[i]);
+		if (ret) {
+			dma_buf_end_cpu_access(dmabufs[i], DMA_BIDIRECTIONAL);
+			goto out;
+		}
+
+		tz_ions[i] = qcom_tzmem_alloc(dmabufs[i]->size <= SZ_512K ? pool : ion_pool,
+					      dmabufs[i]->size, GFP_KERNEL);
+		if (!tz_ions[i]) {
+			ret = -ENOMEM;
+			goto out;
+		}
+
+		memcpy(tz_ions[i], maps[i].vaddr, dmabufs[i]->size);
+		phys = qcom_tzmem_to_phys(tz_ions[i]);
+
+		if (is_64) {
+			u64 pa64 = (u64)phys;
+
+			memcpy((u8 *)cmd + off, &pa64, sizeof(pa64));
+		} else {
+			u32 pa32 = (u32)phys;
+
+			memcpy((u8 *)cmd + off, &pa32, sizeof(pa32));
+		}
+	}
+
+	ret = qcom_scm_qseecom_app_send_with_response(ctx->client->app_id,
+			cmd, req.cmd_req_len, rsp, req.resp_len, &response);
+	if (!ret)
+		ret = qseecom_legacy_process_response(ctx->client->app_id, &response);
+	pr_debug("qseecom_modfd: app=%u clen=%u rlen=%u cmd0=%08x pa0=%pa ion=%08x/%08x/%08x/%08x ret=%d rsp0=%08x\n",
+			    ctx->client->app_id, req.cmd_req_len, req.resp_len,
+			    req.cmd_req_len >= 4 ? *(u32 *)cmd : 0,
+			    tz_ions[0] ? &(phys_addr_t){ qcom_tzmem_to_phys(tz_ions[0]) } : &(phys_addr_t){ 0 },
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[0] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[1] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[2] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[3] : 0,
+			    ret, req.resp_len >= 4 ? *(u32 *)rsp : 0);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < MAX_ION_FD; i++) {
+		if (tz_ions[i])
+			memcpy(maps[i].vaddr, tz_ions[i], dmabufs[i]->size);
+	}
+
+	if (copy_to_user(req.resp_buf, rsp, req.resp_len))
+		ret = -EFAULT;
+
+out:
+	for (i = 0; i < MAX_ION_FD; i++) {
+		if (tz_ions[i])
+			qcom_tzmem_free(tz_ions[i]);
+		if (!iosys_map_is_null(&maps[i])) {
+			dma_buf_vunmap(dmabufs[i], &maps[i]);
+			dma_buf_end_cpu_access(dmabufs[i], DMA_BIDIRECTIONAL);
+		}
+		if (dmabufs[i])
+			dma_buf_put(dmabufs[i]);
+	}
+	if (rsp)
+		qcom_tzmem_free(rsp);
+	if (cmd)
+		qcom_tzmem_free(cmd);
+	return ret;
+}
+
 static long qseecom_legacy_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -648,6 +791,10 @@ static long qseecom_legacy_ioctl(struct file *file, unsigned int cmd,
 	}
 	case QSEECOM_IOCTL_SEND_CMD_REQ:
 		return qseecom_legacy_send_cmd(ctx, arg);
+	case QSEECOM_IOCTL_SEND_MODFD_CMD_REQ:
+		return qseecom_legacy_send_modfd_cmd(ctx, arg, false);
+	case QSEECOM_IOCTL_SEND_MODFD_CMD_64_REQ:
+		return qseecom_legacy_send_modfd_cmd(ctx, arg, true);
 	case QSEECOM_IOCTL_REGISTER_LISTENER_REQ:
 		return qseecom_legacy_register_listener(ctx, arg);
 	case QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ:

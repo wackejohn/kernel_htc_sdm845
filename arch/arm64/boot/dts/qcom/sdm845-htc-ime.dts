@@ -556,6 +556,30 @@
 		bias-disable;
 	};
 
+	fpc1020_reset_reset: fpc1020-reset-reset-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	fpc1020_reset_active: fpc1020-reset-active-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	fpc1020_irq_active: fpc1020-irq-active-state {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
 	/* AUD_USB_POSITION: high when the headset's mic and ground are routed right */
 	aud_usb_position_default: aud-usb-position-default-state {
 		pins = "gpio128";
@@ -1655,5 +1679,34 @@
 		wcd9340_usbc: endpoint {
 			remote-endpoint = <&fsa4476_codec>;
 		};
+	};
+};
+
+&pmi8998_gpios {
+	fpc1020_fp1v8_enable: fpc1020-fp1v8-enable-state {
+		pins = "gpio2";
+		function = "normal";
+		bias-disable;
+		output-high;
+		power-source = <0>;
+	};
+};
+
+&soc {
+	fp_fpc1020 {
+		compatible = "fpc,fpc1020";
+		irq-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&pmi8998_gpios 2 GPIO_ACTIVE_HIGH>;
+		fpc,enable-wakeup;
+		pinctrl-names = "fpc1020_irq_active",
+				"fpc1020_reset_reset",
+				"fpc1020_reset_active",
+				"fpc1020_fp1v8_enable";
+		pinctrl-0 = <&fpc1020_irq_active>;
+		pinctrl-1 = <&fpc1020_reset_reset>;
+		pinctrl-2 = <&fpc1020_reset_active>;
+		pinctrl-3 = <&fpc1020_fp1v8_enable>;
+		status = "okay";
 	};
 };

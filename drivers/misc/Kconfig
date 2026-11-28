@@ -576,6 +576,14 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config FPC1020_PLATFORM_TEE
+	tristate "FPC1020/FPC1272 Fingerprint sensor TEE platform driver"
+	depends on OF && GPIOLIB
+	help
+	  Platform TEE support driver for Fingerprint Cards FPC1020/FPC1272
+	  sensors (used on HTC U12+ / SDM845). Exposes sysfs controls for
+	  reset, IRQ, pinctrl, and wakelock to userspace fingerprint HAL.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

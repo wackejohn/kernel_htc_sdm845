@@ -229,15 +229,31 @@ static int q6voice_path_start(struct q6voice_path *p)
 	}
 
 	if (p->v->sid >= 0 && !p->runtime->cal_ready) {
+		const struct firmware *proc_columns = NULL;
+
 		ret = q6voice_load_cal_mem(p->v, mvm, &p->runtime->devcfg_mem,
 					   "ime/vocproc-devcfg.bin");
 		if (!ret)
 			ret = q6cvp_register_dev_cfg(cvp, &p->runtime->devcfg_mem);
-		if (!ret)
-			p->runtime->cal_ready = true;
-		else {
+		if (ret) {
 			q6voice_free_cal_mem(mvm, &p->runtime->devcfg_mem);
 			dev_warn(dev, "voice devcfg registration failed (non-fatal): %d\n", ret);
+		} else {
+			ret = q6voice_load_cal_mem(p->v, mvm, &p->runtime->static_mem,
+						   "ime/vocproc-static.bin");
+			if (!ret)
+				ret = request_firmware(&proc_columns, "ime/vocproc-columns.bin",
+						       mvm->dev);
+			if (!ret)
+				ret = q6cvp_register_cal(cvp, &p->runtime->static_mem,
+							 proc_columns->data, proc_columns->size);
+			if (proc_columns)
+				release_firmware(proc_columns);
+			if (ret) {
+				q6voice_free_cal_mem(mvm, &p->runtime->static_mem);
+				dev_warn(dev, "voice static cal registration failed (non-fatal): %d\n", ret);
+			}
+			p->runtime->cal_ready = true;
 		}
 	}
 
