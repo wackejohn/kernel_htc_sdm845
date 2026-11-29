@@ -605,7 +605,8 @@ static int qseecom_legacy_send_cmd(struct qseecom_legacy_context *ctx,
 		goto out;
 	}
 
-	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len)) {
+	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len) ||
+	    copy_from_user(rsp, req.resp_buf, req.resp_len)) {
 		ret = -EFAULT;
 		goto out;
 	}
@@ -668,7 +669,8 @@ static int qseecom_legacy_send_modfd_cmd(struct qseecom_legacy_context *ctx,
 		goto out;
 	}
 
-	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len)) {
+	if (copy_from_user(cmd, req.cmd_req_buf, req.cmd_req_len) ||
+	    copy_from_user(rsp, req.resp_buf, req.resp_len)) {
 		ret = -EFAULT;
 		goto out;
 	}
@@ -733,15 +735,14 @@ static int qseecom_legacy_send_modfd_cmd(struct qseecom_legacy_context *ctx,
 			cmd, req.cmd_req_len, rsp, req.resp_len, &response);
 	if (!ret)
 		ret = qseecom_legacy_process_response(ctx->client->app_id, &response);
-	pr_debug("qseecom_modfd: app=%u clen=%u rlen=%u cmd0=%08x pa0=%pa ion=%08x/%08x/%08x/%08x ret=%d rsp0=%08x\n",
-			    ctx->client->app_id, req.cmd_req_len, req.resp_len,
-			    req.cmd_req_len >= 4 ? *(u32 *)cmd : 0,
+	pr_debug("qseecom_modfd: app=%u is64=%d clen=%u rlen=%u fd0=%d off0=%u sz0=%zu pa0=%pa ret=%d rsp0=%08x rsp1=%08x\n",
+			    ctx->client->app_id, is_64, req.cmd_req_len, req.resp_len,
+			    req.ifd_data[0].fd, req.ifd_data[0].cmd_buf_offset,
+			    dmabufs[0] ? dmabufs[0]->size : 0,
 			    tz_ions[0] ? &(phys_addr_t){ qcom_tzmem_to_phys(tz_ions[0]) } : &(phys_addr_t){ 0 },
-			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[0] : 0,
-			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[1] : 0,
-			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[2] : 0,
-			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[3] : 0,
-			    ret, req.resp_len >= 4 ? *(u32 *)rsp : 0);
+			    ret,
+			    req.resp_len >= 4 ? *(u32 *)rsp : 0,
+			    req.resp_len >= 8 ? ((u32 *)rsp)[1] : 0);
 	if (ret)
 		goto out;
 

@@ -1690,6 +1690,14 @@
 		output-high;
 		power-source = <0>;
 	};
+
+	fpc1020_fp3v3_enable: fpc1020-fp3v3-enable-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-disable;
+		output-high;
+		power-source = <0>;
+	};
 };
 
 &soc {
@@ -1707,6 +1715,24 @@
 		pinctrl-1 = <&fpc1020_reset_reset>;
 		pinctrl-2 = <&fpc1020_reset_active>;
 		pinctrl-3 = <&fpc1020_fp1v8_enable>;
+		status = "disabled";
+	};
+
+	goodix_fp {
+		compatible = "goodix,fingerprint";
+		irq-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_HIGH>;
+		pwr-gpios = <&pmi8998_gpios 5 GPIO_ACTIVE_HIGH>;
+		clocks = <&gcc GCC_QUPV3_WRAP1_S7_CLK>;
+		clock-names = "se";
+		pinctrl-names = "default",
+				"fpc1020_irq_active",
+				"goodix_reset_low",
+				"goodix_reset_high";
+		pinctrl-0 = <&fpc1020_fp3v3_enable>;
+		pinctrl-1 = <&fpc1020_irq_active>;
+		pinctrl-2 = <&fpc1020_reset_reset>;
+		pinctrl-3 = <&fpc1020_reset_active>;
 		status = "okay";
 	};
 };

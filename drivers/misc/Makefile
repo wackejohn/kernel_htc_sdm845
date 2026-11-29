@@ -73,3 +73,4 @@ obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_FPC1020_PLATFORM_TEE) += fpc1020_platform_tee.o
+obj-$(CONFIG_GOODIX_FP_TEE)	+= goodix_fp.o
