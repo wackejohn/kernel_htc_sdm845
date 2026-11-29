@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/compat.h>
 #include <linux/dma-heap.h>
 #include <linux/fcntl.h>
 #include <linux/fdtable.h>
@@ -10,24 +11,57 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 
-static int ion_legacy_alloc(unsigned long arg)
+struct ion_new_allocation_data {
+	__u64 len;
+	__u32 heap_id_mask;
+	__u32 flags;
+	__u32 fd;
+	__u32 unused;
+};
+
+#define ION_IOC_NEW_ALLOC	_IOWR(ION_IOC_MAGIC, 0, \
+				      struct ion_new_allocation_data)
+
+#ifdef CONFIG_COMPAT
+struct compat_ion_allocation_data {
+	compat_size_t len;
+	compat_size_t align;
+	compat_uint_t heap_id_mask;
+	compat_uint_t flags;
+	compat_int_t handle;
+};
+
+#define COMPAT_ION_IOC_ALLOC	_IOWR(ION_IOC_MAGIC, 0, \
+				      struct compat_ion_allocation_data)
+#endif
+
+static int ion_legacy_alloc_fd(size_t len)
 {
-	struct ion_allocation_data req = {};
 	struct dma_heap *heap;
 	int fd;
-	int ret = 0;
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (!req.len)
+	if (!len)
 		return -EINVAL;
 
 	heap = dma_heap_find("system");
 	if (!heap)
 		return -ENODEV;
 
-	fd = dma_heap_bufferfd_alloc(heap, req.len, O_RDWR | O_CLOEXEC, 0);
+	fd = dma_heap_bufferfd_alloc(heap, len, O_RDWR | O_CLOEXEC, 0);
 	dma_heap_put(heap);
+	return fd;
+}
+
+static int ion_legacy_alloc(unsigned long arg)
+{
+	struct ion_allocation_data req = {};
+	int fd;
+	int ret = 0;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	fd = ion_legacy_alloc_fd(req.len);
 	if (fd < 0)
 		return fd;
 
@@ -39,6 +73,52 @@ static int ion_legacy_alloc(unsigned long arg)
 
 	return ret;
 }
+
+static int ion_legacy_new_alloc(unsigned long arg)
+{
+	struct ion_new_allocation_data req = {};
+	int fd;
+	int ret = 0;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	fd = ion_legacy_alloc_fd(req.len);
+	if (fd < 0)
+		return fd;
+
+	req.fd = fd;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+		close_fd(fd);
+		ret = -EFAULT;
+	}
+
+	return ret;
+}
+
+#ifdef CONFIG_COMPAT
+static int ion_legacy_compat_alloc(unsigned long arg)
+{
+	struct compat_ion_allocation_data req = {};
+	int fd;
+	int ret = 0;
+
+	if (copy_from_user(&req, compat_ptr(arg), sizeof(req)))
+		return -EFAULT;
+
+	fd = ion_legacy_alloc_fd(req.len);
+	if (fd < 0)
+		return fd;
+
+	req.handle = fd;
+	if (copy_to_user(compat_ptr(arg), &req, sizeof(req))) {
+		close_fd(fd);
+		ret = -EFAULT;
+	}
+
+	return ret;
+}
+#endif
 
 static int ion_legacy_dup_fd(int oldfd)
 {
@@ -118,6 +198,8 @@ static long ion_legacy_ioctl(struct file *file, unsigned int cmd,
 	switch (cmd) {
 	case ION_IOC_ALLOC:
 		return ion_legacy_alloc(arg);
+	case ION_IOC_NEW_ALLOC:
+		return ion_legacy_new_alloc(arg);
 	case ION_IOC_FREE:
 		return ion_legacy_free(arg);
 	case ION_IOC_MAP:
@@ -132,9 +214,22 @@ static long ion_legacy_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+#ifdef CONFIG_COMPAT
+static long ion_legacy_compat_ioctl(struct file *file, unsigned int cmd,
+				    unsigned long arg)
+{
+	if (cmd == COMPAT_ION_IOC_ALLOC)
+		return ion_legacy_compat_alloc(arg);
+	return ion_legacy_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
 static const struct file_operations ion_legacy_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = ion_legacy_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = ion_legacy_compat_ioctl,
+#endif
 };
 
 static struct miscdevice ion_legacy_device = {
