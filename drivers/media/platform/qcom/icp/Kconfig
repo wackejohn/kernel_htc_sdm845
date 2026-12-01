@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_ICP
+	tristate "Qualcomm Spectra 280 ICP Hardware ISP driver"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on IOMMU_API
+	help
+	  Driver for Qualcomm Spectra 280 Image Control Processor (Cortex-A5 +
+	  BPS + IPE) on SDM845. Boots CAMERA_ICP.elf and exposes HFI transport
+	  via /dev/qcom_icp.
