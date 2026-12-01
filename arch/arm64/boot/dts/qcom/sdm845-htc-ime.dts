@@ -235,6 +235,92 @@
 		enable-active-high;
 	};
 
+	/* Rear 2x Telephoto (IMX351) regulators */
+	vreg_cam1_a1v8: regulator-cam1-a1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_a1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tca6418 3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	vreg_cam1_vdig: regulator-cam1-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vdig";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		gpio = <&tca6418 0 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_cam_1v1>;
+	};
+
+	vreg_cam1_vana: regulator-cam1-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_cam1_a1v8>;
+	};
+
+	vreg_cam1_vaf: regulator-cam1-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/* Front Aux (S5K4H9S) regulators */
+	vreg_cam2_vdig: regulator-cam2-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_vdig";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		gpio = <&tca6418 5 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_cam_1v1>;
+	};
+
+	vreg_cam2_vana: regulator-cam2-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/* Front Main (S5K4H9M) regulators */
+	vreg_cam3_vdig: regulator-cam3-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vdig";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		gpio = <&tca6418 16 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_cam_1v1>;
+	};
+
+	vreg_cam3_vana: regulator-cam3-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/* CSIPHY1 MIPI mux: 0 = Rear 2x Tele (IMX351), 1 = Front Aux (S5K4H9S) */
+	cam_csiphy1_mux: mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		mux-gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		label = "gpio-keys";
@@ -1402,6 +1488,33 @@
 				remote-endpoint = <&imx363_ep>;
 			};
 		};
+
+		port@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			csiphy1_ep0: endpoint@0 {
+				reg = <0>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx351_ep>;
+			};
+
+			csiphy1_ep1: endpoint@1 {
+				reg = <1>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&s5k4h9s_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&s5k4h9m_ep>;
+			};
+		};
 	};
 };
 
@@ -1455,6 +1568,103 @@
 				link-frequencies = /bits/ 64 <636000000 321000000>;
 				data-lanes = <1 2 3 4>;
 				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	imx351: camera@10 {
+		compatible = "sony,imx351";
+		reg = <0x10>;
+
+		reset-gpios = <&tca6418 4 GPIO_ACTIVE_LOW>;
+		sid-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
+		mux-controls = <&cam_csiphy1_mux>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cam_mclk1_default>;
+		pinctrl-1 = <&cam_mclk1_sleep>;
+
+		clocks = <&clock_camcc CAM_CC_MCLK1_CLK>;
+		clock-frequency = <24000000>;
+
+		vana-supply = <&vreg_cam1_vana>;
+		vdig-supply = <&vreg_cam1_vdig>;
+		vio-supply = <&vreg_l22a_3p3>;
+		drv-supply = <&vreg_cam_drv>;
+
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			imx351_ep: endpoint {
+				link-frequencies = /bits/ 64 <627000000>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&csiphy1_ep0>;
+			};
+		};
+	};
+
+	s5k4h9s: camera@2d {
+		compatible = "samsung,s5k4h9";
+		reg = <0x2d>;
+
+		reset-gpios = <&tca6418 7 GPIO_ACTIVE_LOW>;
+		mux-controls = <&cam_csiphy1_mux>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cam_mclk2_default>;
+		pinctrl-1 = <&cam_mclk2_sleep>;
+
+		clocks = <&clock_camcc CAM_CC_MCLK2_CLK>;
+		clock-frequency = <24000000>;
+
+		vana-supply = <&vreg_cam2_vana>;
+		vdig-supply = <&vreg_cam2_vdig>;
+		vio-supply = <&vreg_l22a_3p3>;
+		drv-supply = <&vreg_cam_drv>;
+
+		orientation = <0>;
+		rotation = <270>;
+
+		port {
+			s5k4h9s_ep: endpoint {
+				link-frequencies = /bits/ 64 <726000000>;
+				data-lanes = <1 2>;
+				remote-endpoint = <&csiphy1_ep1>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	s5k4h9m: camera@10 {
+		compatible = "samsung,s5k4h9";
+		reg = <0x10>;
+
+		reset-gpios = <&tca6418 9 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cam_mclk3_default>;
+		pinctrl-1 = <&cam_mclk3_sleep>;
+
+		clocks = <&clock_camcc CAM_CC_MCLK3_CLK>;
+		clock-frequency = <24000000>;
+
+		vana-supply = <&vreg_cam3_vana>;
+		vdig-supply = <&vreg_cam3_vdig>;
+		vio-supply = <&vreg_l22a_3p3>;
+
+		orientation = <0>;
+		rotation = <270>;
+
+		port {
+			s5k4h9m_ep: endpoint {
+				link-frequencies = /bits/ 64 <726000000>;
+				data-lanes = <1 2>;
+				remote-endpoint = <&csiphy2_ep>;
 			};
 		};
 	};

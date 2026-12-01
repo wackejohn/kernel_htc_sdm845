@@ -267,6 +267,20 @@ config VIDEO_IMX355
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx355.
 
+config VIDEO_IMX351
+	tristate "Sony IMX351 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX351 camera.
+
+config VIDEO_S5K4H9
+	tristate "Samsung S5K4H9 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung
+	  S5K4H9 camera.
+
 config VIDEO_IMX363
 	tristate "Sony IMX363 sensor support"
 	select V4L2_CCI_I2C
