@@ -790,12 +790,30 @@ static long qseecom_legacy_ioctl(struct file *file, unsigned int cmd,
 		mutex_unlock(&qseecom_legacy_app_lock);
 		return ret;
 	}
-	case QSEECOM_IOCTL_SEND_CMD_REQ:
-		return qseecom_legacy_send_cmd(ctx, arg);
-	case QSEECOM_IOCTL_SEND_MODFD_CMD_REQ:
-		return qseecom_legacy_send_modfd_cmd(ctx, arg, false);
-	case QSEECOM_IOCTL_SEND_MODFD_CMD_64_REQ:
-		return qseecom_legacy_send_modfd_cmd(ctx, arg, true);
+	case QSEECOM_IOCTL_SEND_CMD_REQ: {
+		int ret;
+
+		mutex_lock(&qseecom_legacy_app_lock);
+		ret = qseecom_legacy_send_cmd(ctx, arg);
+		mutex_unlock(&qseecom_legacy_app_lock);
+		return ret;
+	}
+	case QSEECOM_IOCTL_SEND_MODFD_CMD_REQ: {
+		int ret;
+
+		mutex_lock(&qseecom_legacy_app_lock);
+		ret = qseecom_legacy_send_modfd_cmd(ctx, arg, false);
+		mutex_unlock(&qseecom_legacy_app_lock);
+		return ret;
+	}
+	case QSEECOM_IOCTL_SEND_MODFD_CMD_64_REQ: {
+		int ret;
+
+		mutex_lock(&qseecom_legacy_app_lock);
+		ret = qseecom_legacy_send_modfd_cmd(ctx, arg, true);
+		mutex_unlock(&qseecom_legacy_app_lock);
+		return ret;
+	}
 	case QSEECOM_IOCTL_REGISTER_LISTENER_REQ:
 		return qseecom_legacy_register_listener(ctx, arg);
 	case QSEECOM_IOCTL_UNREGISTER_LISTENER_REQ:

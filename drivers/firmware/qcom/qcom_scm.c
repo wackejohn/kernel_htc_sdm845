@@ -2126,13 +2126,25 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 
 	/*
 	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
-	 * so lock things here. This needs to be extended to callback/listener
-	 * handling when support for that is implemented.
+	 * so lock things here. Also hold crypto clocks and interconnect
+	 * bandwidth so concurrent PAS calls cannot gate CE clocks mid-SMC.
 	 */
+	status = qcom_scm_clk_enable();
+	if (status)
+		return status;
+
+	status = qcom_scm_bw_enable();
+	if (status) {
+		qcom_scm_clk_disable();
+		return status;
+	}
 
 	mutex_lock(&qcom_scm_qseecom_call_lock);
 	status = __qcom_scm_qseecom_call(desc, res);
 	mutex_unlock(&qcom_scm_qseecom_call_lock);
+
+	qcom_scm_bw_disable();
+	qcom_scm_clk_disable();
 
 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
 		__func__, desc->owner, desc->svc, desc->cmd, res->result,
