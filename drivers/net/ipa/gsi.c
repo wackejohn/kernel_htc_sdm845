@@ -89,6 +89,7 @@
 #define GSI_EVT_RING_INT_MODT		(32 * 1) /* 1ms under 32KHz clock */
 
 #define GSI_CMD_TIMEOUT			50	/* milliseconds */
+#define GSI_QUIESCE_TIMEOUT		1000	/* milliseconds */
 
 #define GSI_CHANNEL_STOP_RETRIES	10
 #define GSI_CHANNEL_MODEM_HALT_RETRIES	10
@@ -807,16 +808,25 @@ static struct gsi_trans *gsi_channel_trans_last(struct gsi_channel *channel)
 }
 
 /* Wait for transaction activity on a channel to complete */
-static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
+static int gsi_channel_trans_quiesce(struct gsi_channel *channel)
 {
 	struct gsi_trans *trans;
+	int ret = 0;
 
 	/* Get the last transaction, and wait for it to complete */
 	trans = gsi_channel_trans_last(channel);
 	if (trans) {
-		wait_for_completion(&trans->completion);
+		if (!wait_for_completion_timeout(&trans->completion,
+				msecs_to_jiffies(GSI_QUIESCE_TIMEOUT))) {
+			dev_warn(channel->gsi->dev,
+				 "channel %u quiesce timed out\n",
+				 gsi_channel_id(channel));
+			ret = -ETIMEDOUT;
+		}
 		gsi_trans_free(trans);
 	}
+
+	return ret;
 }
 
 /* Program a channel for use; there is no gsi_channel_deprogram() */
@@ -979,7 +989,9 @@ static int __gsi_channel_stop(struct gsi_channel *channel, bool suspend)
 	int ret;
 
 	/* Wait for any underway transactions to complete before stopping. */
-	gsi_channel_trans_quiesce(channel);
+	ret = gsi_channel_trans_quiesce(channel);
+	if (ret && suspend)
+		return ret;
 
 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
 	if (suspend && gsi->version < IPA_VERSION_4_0)
