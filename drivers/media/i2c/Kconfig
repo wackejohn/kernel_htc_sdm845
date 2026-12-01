@@ -274,6 +274,24 @@ config VIDEO_IMX363
 	  This is a Video4Linux2 sensor driver for the Sony
 	  IMX363 camera.
 
+config VIDEO_LC898214XD
+	tristate "ON Semi LC898214XD closed-loop VCM driver"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a V4L2 lens subdev driver for the ON Semiconductor
+	  LC898214XD closed-loop VCM actuator.
+
+config VIDEO_LC898123F40
+	tristate "ON Semi LC898123F40 Flash-ROM OIS driver"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a V4L2 subdev driver for the ON Semiconductor
+	  LC898123F40 optical image stabilization controller.
+
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx363.
 

@@ -217,6 +217,24 @@
 		vin-supply = <&vreg_cam0_a1v8>;
 	};
 
+	vreg_cam0_vaf: regulator-cam0-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	vreg_cam_drv: regulator-cam-drv {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_drv";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tca6418 13 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 		label = "gpio-keys";
@@ -1395,6 +1413,22 @@
 	#address-cells = <1>;
 	#size-cells = <0>;
 
+	vcm_rear0: vcm@72 {
+		compatible = "onnn,lc898214xd";
+		reg = <0x72>;
+		vio-supply = <&vreg_l22a_3p3>;
+		vaf-supply = <&vreg_cam0_vaf>;
+		drv-supply = <&vreg_cam_drv>;
+	};
+
+	ois_rear0: ois@3e {
+		compatible = "onnn,lc898123f40";
+		reg = <0x3e>;
+		vio-supply = <&vreg_l22a_3p3>;
+		vaf-supply = <&vreg_cam0_vaf>;
+		drv-supply = <&vreg_cam_drv>;
+	};
+
 	imx363: camera@1a {
 		compatible = "sony,imx363";
 		reg = <0x1a>;
@@ -1414,6 +1448,7 @@
 		orientation = <1>;
 		rotation = <90>;
 		flash-leds = <&pmi8998_flash_led>;
+		lens-focus = <&vcm_rear0>;
 
 		port {
 			imx363_ep: endpoint {
@@ -1437,6 +1472,13 @@
 &i2c11 {
 	clock-frequency = <400000>;
 	status = "okay";
+
+	proximity@29 {
+		compatible = "st,vl53l0x";
+		reg = <0x29>;
+		vdd-supply = <&vreg_l19a_2p8>;
+		reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
+	};
 
 	vibrator@59 {
 		compatible = "dongwoon,dw7912";
