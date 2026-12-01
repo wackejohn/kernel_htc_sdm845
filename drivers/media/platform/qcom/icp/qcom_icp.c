@@ -12,6 +12,8 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -84,6 +86,8 @@
 #define SHMEM_OFF_MSG_Q			0x03000
 #define SHMEM_OFF_DBG_Q			0x04000
 #define SHMEM_OFF_SFR			0x20000
+#define SHMEM_OFF_USER			0x40000
+#define SHMEM_USER_BYTES		(ICP_IOVA_SHMEM_SIZE - SHMEM_OFF_USER) /* 768 KB @ IOVA 0x00540000 */
 
 #define ICP_CMD_Q_BYTES			4096
 #define ICP_MSG_Q_BYTES			4096
@@ -105,9 +109,21 @@ struct qcom_icp_packet {
 	__u64 data_ptr;
 };
 
+struct qcom_icp_dmabuf_map {
+	__s32 fd;
+	__u32 flags;
+	__u64 iova;
+	__u64 size;
+};
+
 #define QCOM_ICP_IOC_BOOT		_IOR(QCOM_ICP_IOC_MAGIC, 1, struct qcom_icp_info)
 #define QCOM_ICP_IOC_SEND_CMD		_IOW(QCOM_ICP_IOC_MAGIC, 2, struct qcom_icp_packet)
 #define QCOM_ICP_IOC_RECV_MSG		_IOWR(QCOM_ICP_IOC_MAGIC, 3, struct qcom_icp_packet)
+#define QCOM_ICP_IOC_MAP_DMABUF		_IOWR(QCOM_ICP_IOC_MAGIC, 4, struct qcom_icp_dmabuf_map)
+#define QCOM_ICP_IOC_UNMAP_DMABUF	_IOW(QCOM_ICP_IOC_MAGIC, 5, struct qcom_icp_dmabuf_map)
+
+#define ICP_IOVA_DMABUF_BASE		0x01000000UL
+#define ICP_IOVA_DMABUF_END		0x40000000UL
 
 struct hfi_qtbl_hdr {
 	u32 qtbl_version;
@@ -163,6 +179,15 @@ struct icp_region {
 	size_t size;
 };
 
+struct icp_dmabuf_entry {
+	struct list_head node;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	unsigned long iova;
+	size_t size;
+};
+
 struct qcom_icp {
 	struct device *dev;
 	struct miscdevice miscdev;
@@ -183,6 +208,9 @@ struct qcom_icp {
 	struct icp_region shmem_reg;
 	struct icp_region heap_reg;
 	struct icp_region qdss_reg;
+
+	struct list_head dmabufs;
+	unsigned long next_iova;
 
 	struct mutex lock;
 	struct completion msg_comp;
@@ -348,6 +376,114 @@ static int qcom_icp_read_msg(struct qcom_icp *icp, void *out, u32 max_bytes, u32
 	return 0;
 }
 
+static int qcom_icp_wait_msg_locked(struct qcom_icp *icp, void *out, u32 max_bytes,
+				    u32 *out_bytes, u32 timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	int ret;
+
+	for (;;) {
+		ret = qcom_icp_read_msg(icp, out, max_bytes, out_bytes);
+		if (ret != -EAGAIN)
+			return ret;
+		if (!timeout_ms || time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+		reinit_completion(&icp->msg_comp);
+		/* Re-check after reinit_completion to avoid lost wakeup */
+		ret = qcom_icp_read_msg(icp, out, max_bytes, out_bytes);
+		if (ret != -EAGAIN)
+			return ret;
+		mutex_unlock(&icp->lock);
+		wait_for_completion_timeout(&icp->msg_comp,
+					    min_t(unsigned long, deadline - jiffies,
+						  msecs_to_jiffies(50)));
+		mutex_lock(&icp->lock);
+	}
+}
+
+static int qcom_icp_map_dmabuf_locked(struct qcom_icp *icp, s32 fd, u64 *out_iova, u64 *out_size)
+{
+	struct icp_dmabuf_entry *ent;
+	struct scatterlist *sg;
+	unsigned long cur_iova;
+	size_t total = 0;
+	int i, ret;
+
+	ent = kzalloc(sizeof(*ent), GFP_KERNEL);
+	if (!ent)
+		return -ENOMEM;
+
+	ent->dmabuf = dma_buf_get(fd);
+	if (IS_ERR(ent->dmabuf)) {
+		ret = PTR_ERR(ent->dmabuf);
+		goto err_free;
+	}
+
+	ent->attach = dma_buf_attach(ent->dmabuf, icp->dev);
+	if (IS_ERR(ent->attach)) {
+		ret = PTR_ERR(ent->attach);
+		goto err_put;
+	}
+
+	ent->sgt = dma_buf_map_attachment(ent->attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(ent->sgt)) {
+		ret = PTR_ERR(ent->sgt);
+		goto err_detach;
+	}
+
+	for_each_sgtable_sg(ent->sgt, sg, i)
+		total += PAGE_ALIGN(sg->length);
+
+	if (!total || icp->next_iova + total > ICP_IOVA_DMABUF_END) {
+		ret = -ENOMEM;
+		goto err_unmap_att;
+	}
+
+	ent->iova = icp->next_iova;
+	ent->size = total;
+	cur_iova = ent->iova;
+
+	for_each_sgtable_sg(ent->sgt, sg, i) {
+		size_t len = PAGE_ALIGN(sg->length);
+		phys_addr_t pa = page_to_phys(sg_page(sg));
+
+		ret = iommu_map(icp->domain, cur_iova, pa, len,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (ret) {
+			if (cur_iova > ent->iova)
+				iommu_unmap(icp->domain, ent->iova, cur_iova - ent->iova);
+			goto err_unmap_att;
+		}
+		cur_iova += len;
+	}
+
+	icp->next_iova = ALIGN(ent->iova + total, SZ_64K);
+	list_add_tail(&ent->node, &icp->dmabufs);
+	*out_iova = ent->iova;
+	*out_size = ent->size;
+	return 0;
+
+err_unmap_att:
+	dma_buf_unmap_attachment(ent->attach, ent->sgt, DMA_BIDIRECTIONAL);
+err_detach:
+	dma_buf_detach(ent->dmabuf, ent->attach);
+err_put:
+	dma_buf_put(ent->dmabuf);
+err_free:
+	kfree(ent);
+	return ret;
+}
+
+static void qcom_icp_unmap_entry(struct qcom_icp *icp, struct icp_dmabuf_entry *ent)
+{
+	iommu_unmap(icp->domain, ent->iova, ent->size);
+	dma_buf_unmap_attachment(ent->attach, ent->sgt, DMA_BIDIRECTIONAL);
+	dma_buf_detach(ent->dmabuf, ent->attach);
+	dma_buf_put(ent->dmabuf);
+	list_del(&ent->node);
+	kfree(ent);
+}
+
 static int qcom_icp_load_fw(struct qcom_icp *icp)
 {
 	const struct firmware *fw;
@@ -471,10 +607,10 @@ static int qcom_icp_boot_locked(struct qcom_icp *icp)
 
 	qcom_icp_init_qtbl(icp);
 
-	/* Release A5 CPU & QGIC from reset (matches CAF cam_hfi_enable_cpu) */
+	/* Release A5 CPU & QGIC from reset (keep WFI clock gating off so HOST2ICPINT wakes A5) */
 	writel(ICP_FLAG_CSR_A5_EN, icp->csr_base + HFI_REG_A5_CSR_A5_CONTROL);
 	writel(0x10, icp->csr_base + HFI_REG_A5_CSR_NSEC_RESET);
-	writel(ICP_FLAG_CSR_A5_EN | ICP_FLAG_CSR_WAKE_UP_EN | ICP_CSR_EN_CLKGATE_WFI,
+	writel(ICP_FLAG_CSR_A5_EN | ICP_FLAG_CSR_WAKE_UP_EN,
 	       icp->csr_base + HFI_REG_A5_CSR_A5_CONTROL);
 
 	writel(ICP_IOVA_SHMEM_BASE + SHMEM_OFF_QTBL, icp->csr_base + HFI_REG_QTBL_PTR);
@@ -502,6 +638,7 @@ static int qcom_icp_boot_locked(struct qcom_icp *icp)
 	icp->fw_version = readl(icp->csr_base + HFI_REG_FW_VERSION);
 	writel(INTR_ENABLE | INTR_ENABLE_WD0, icp->csr_base + HFI_REG_A5_CSR_A2HOSTINTEN);
 	icp->booted = true;
+	msleep(20);
 
 	dev_info(icp->dev, "Spectra 280 ICP booted! hw_ver=0x%08x fw_ver=0x%08x\n",
 		 icp->hw_version, icp->fw_version);
@@ -511,10 +648,9 @@ static int qcom_icp_boot_locked(struct qcom_icp *icp)
 		u32 init_cmd[2] = { 8, HFI_CMD_SYS_INIT };
 		struct hfi_qtbl *qtbl = icp->shmem_reg.vaddr + SHMEM_OFF_QTBL;
 		if (qcom_icp_write_cmd(icp, init_cmd, sizeof(init_cmd)) == 0) {
-			wait_for_completion_timeout(&icp->msg_comp, msecs_to_jiffies(200));
-			if (qcom_icp_read_msg(icp, msg, sizeof(msg), &msg_len) == 0) {
-				dev_info(icp->dev, "HFI SYS_INIT reply: len=%u op=0x%08x\n",
-					 msg_len, msg[1]);
+			if (qcom_icp_wait_msg_locked(icp, msg, sizeof(msg), &msg_len, 1000) == 0) {
+				dev_info(icp->dev, "HFI SYS_INIT reply: len=%u op=0x%08x err=%u\n",
+					 msg_len, msg[1], msg[2]);
 			} else {
 				dev_info(icp->dev, "HFI SYS_INIT no reply: cmd(%u/%u) msg(%u/%u) dbg(%u/%u) int=0x%x a5=0x%x\n",
 					 qtbl->q_hdr[0].qhdr_read_idx, qtbl->q_hdr[0].qhdr_write_idx,
@@ -530,8 +666,7 @@ static int qcom_icp_boot_locked(struct qcom_icp *icp)
 	{
 		u32 ping_cmd[4] = { 16, HFI_CMD_SYS_PING, 0x12345678, 0x0 };
 		if (qcom_icp_write_cmd(icp, ping_cmd, sizeof(ping_cmd)) == 0) {
-			wait_for_completion_timeout(&icp->msg_comp, msecs_to_jiffies(200));
-			if (qcom_icp_read_msg(icp, msg, sizeof(msg), &msg_len) == 0 &&
+			if (qcom_icp_wait_msg_locked(icp, msg, sizeof(msg), &msg_len, 500) == 0 &&
 			    msg[1] == HFI_MSG_SYS_PING_ACK) {
 				icp->ping_ok = true;
 				dev_info(icp->dev, "Spectra 280 HFI PING ACK OK! (echo=0x%08x)\n",
@@ -558,6 +693,19 @@ static ssize_t dbg_show(struct device *dev, struct device_attribute *attr, char 
 
 	if (!icp->booted)
 		return sysfs_emit(buf, "not booted\n");
+
+	out += scnprintf(buf + out, PAGE_SIZE - out,
+			 "CSR: ctrl=0x%x int_en=0x%x int_st=0x%x h2i=0x%x a5=0x%x | QGIC: ctlr=0x%x en0=0x%x pend0=0x%x en1=0x%x pend1=0x%x\n",
+			 readl(icp->csr_base + HFI_REG_A5_CSR_A5_CONTROL),
+			 readl(icp->csr_base + HFI_REG_A5_CSR_A2HOSTINTEN),
+			 readl(icp->csr_base + HFI_REG_A5_CSR_A2HOSTINTSTATUS),
+			 readl(icp->csr_base + HFI_REG_A5_CSR_HOST2ICPINT),
+			 readl(icp->csr_base + HFI_REG_A5_CSR_A5_STATUS),
+			 readl(icp->qgic_base + 0x000),
+			 readl(icp->qgic_base + 0x100),
+			 readl(icp->qgic_base + 0x200),
+			 readl(icp->qgic_base + 0x104),
+			 readl(icp->qgic_base + 0x204));
 
 	for (i = 0; i < wr_bytes && out < PAGE_SIZE - 1; i++) {
 		char c = dbg[i];
@@ -647,18 +795,8 @@ static long qcom_icp_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -ENOMEM;
 
 		mutex_lock(&icp->lock);
-		ret = qcom_icp_read_msg(icp, kbuf, pkt.size_bytes, &got);
+		ret = qcom_icp_wait_msg_locked(icp, kbuf, pkt.size_bytes, &got, pkt.timeout_ms);
 		mutex_unlock(&icp->lock);
-		if (ret == -EAGAIN && pkt.timeout_ms) {
-			if (wait_for_completion_timeout(&icp->msg_comp,
-							msecs_to_jiffies(pkt.timeout_ms))) {
-				mutex_lock(&icp->lock);
-				ret = qcom_icp_read_msg(icp, kbuf, pkt.size_bytes, &got);
-				mutex_unlock(&icp->lock);
-			} else {
-				ret = -ETIMEDOUT;
-			}
-		}
 		if (!ret) {
 			pkt.size_bytes = got;
 			if (copy_to_user(u64_to_user_ptr(pkt.data_ptr), kbuf, got) ||
@@ -668,15 +806,67 @@ static long qcom_icp_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		kfree(kbuf);
 		return ret;
 	}
+	case QCOM_ICP_IOC_MAP_DMABUF: {
+		struct qcom_icp_dmabuf_map req;
+
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
+		mutex_lock(&icp->lock);
+		ret = qcom_icp_map_dmabuf_locked(icp, req.fd, &req.iova, &req.size);
+		mutex_unlock(&icp->lock);
+		if (!ret && copy_to_user((void __user *)arg, &req, sizeof(req)))
+			return -EFAULT;
+		return ret;
+	}
+	case QCOM_ICP_IOC_UNMAP_DMABUF: {
+		struct qcom_icp_dmabuf_map req;
+		struct icp_dmabuf_entry *ent, *tmp;
+
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
+		ret = -ENOENT;
+		mutex_lock(&icp->lock);
+		list_for_each_entry_safe(ent, tmp, &icp->dmabufs, node) {
+			if (ent->iova == req.iova) {
+				qcom_icp_unmap_entry(icp, ent);
+				ret = 0;
+				break;
+			}
+		}
+		mutex_unlock(&icp->lock);
+		return ret;
+	}
 	default:
 		return -ENOTTY;
 	}
+}
+
+static int qcom_icp_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct qcom_icp *icp = container_of(filp->private_data, struct qcom_icp, miscdev);
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long off_pages = SHMEM_OFF_USER >> PAGE_SHIFT;
+	unsigned long nr_pages = size >> PAGE_SHIFT;
+	unsigned long i;
+
+	if (size > SHMEM_USER_BYTES || (size & ~PAGE_MASK))
+		return -EINVAL;
+
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	for (i = 0; i < nr_pages; i++) {
+		int ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
+					 icp->shmem_reg.pages[off_pages + i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static const struct file_operations qcom_icp_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = qcom_icp_ioctl,
 	.compat_ioctl = qcom_icp_ioctl,
+	.mmap = qcom_icp_mmap,
 };
 
 static int qcom_icp_probe(struct platform_device *pdev)
@@ -692,6 +882,9 @@ static int qcom_icp_probe(struct platform_device *pdev)
 	icp->dev = dev;
 	mutex_init(&icp->lock);
 	init_completion(&icp->msg_comp);
+	INIT_LIST_HEAD(&icp->dmabufs);
+	icp->next_iova = ICP_IOVA_DMABUF_BASE;
+	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	platform_set_drvdata(pdev, icp);
 
 	icp->qgic_base = devm_platform_ioremap_resource_byname(pdev, "a5_qgic");
@@ -794,9 +987,15 @@ err_domain:
 static void qcom_icp_remove(struct platform_device *pdev)
 {
 	struct qcom_icp *icp = platform_get_drvdata(pdev);
+	struct icp_dmabuf_entry *ent, *tmp;
 
 	device_remove_file(&pdev->dev, &dev_attr_boot);
+	device_remove_file(&pdev->dev, &dev_attr_dbg);
 	misc_deregister(&icp->miscdev);
+	mutex_lock(&icp->lock);
+	list_for_each_entry_safe(ent, tmp, &icp->dmabufs, node)
+		qcom_icp_unmap_entry(icp, ent);
+	mutex_unlock(&icp->lock);
 	if (icp->booted)
 		clk_bulk_disable_unprepare(icp->num_clks, icp->clks);
 	icp_free_region(icp, &icp->qdss_reg);

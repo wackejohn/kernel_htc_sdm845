@@ -2102,7 +2102,8 @@
 		interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
 		power-domains = <&clock_camcc TITAN_TOP_GDSC>,
 				<&clock_camcc BPS_GDSC>,
-				<&clock_camcc IPE_0_GDSC>;
+				<&clock_camcc IPE_0_GDSC>,
+				<&clock_camcc IPE_1_GDSC>;
 		clocks = <&gcc GCC_CAMERA_AHB_CLK>,
 			 <&gcc GCC_CAMERA_AXI_CLK>,
 			 <&clock_camcc CAM_CC_FAST_AHB_CLK_SRC>,
@@ -2120,14 +2121,21 @@
 			 <&clock_camcc CAM_CC_IPE_0_AREG_CLK>,
 			 <&clock_camcc CAM_CC_IPE_0_AXI_CLK>,
 			 <&clock_camcc CAM_CC_IPE_0_CLK>,
-			 <&clock_camcc CAM_CC_IPE_0_CLK_SRC>;
+			 <&clock_camcc CAM_CC_IPE_0_CLK_SRC>,
+			 <&clock_camcc CAM_CC_IPE_1_AHB_CLK>,
+			 <&clock_camcc CAM_CC_IPE_1_AREG_CLK>,
+			 <&clock_camcc CAM_CC_IPE_1_AXI_CLK>,
+			 <&clock_camcc CAM_CC_IPE_1_CLK>,
+			 <&clock_camcc CAM_CC_IPE_1_CLK_SRC>;
 		assigned-clocks = <&clock_camcc CAM_CC_FAST_AHB_CLK_SRC>,
 				  <&clock_camcc CAM_CC_ICP_CLK_SRC>,
 				  <&clock_camcc CAM_CC_BPS_CLK_SRC>,
-				  <&clock_camcc CAM_CC_IPE_0_CLK_SRC>;
+				  <&clock_camcc CAM_CC_IPE_0_CLK_SRC>,
+				  <&clock_camcc CAM_CC_IPE_1_CLK_SRC>;
 		assigned-clock-rates = <200000000>,
 				       <400000000>,
 				       <200000000>,
+				       <240000000>,
 				       <240000000>;
 		iommus = <&apps_smmu 0x1078 0x2>,
 			 <&apps_smmu 0x1020 0x8>,
