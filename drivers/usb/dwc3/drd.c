@@ -10,6 +10,7 @@
 #include <linux/extcon.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 
 #include "debug.h"
@@ -468,8 +469,22 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	if (role != USB_ROLE_NONE) {
+		if (dwc->dev->parent)
+			pm_runtime_forbid(dwc->dev->parent);
+		pm_runtime_forbid(dwc->dev);
+	}
+
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
+	if (dwc->gadget)
+		usb_udc_vbus_handler(dwc->gadget, role == USB_ROLE_DEVICE);
+
+	if (role == USB_ROLE_NONE) {
+		pm_runtime_allow(dwc->dev);
+		if (dwc->dev->parent)
+			pm_runtime_allow(dwc->dev->parent);
+	}
 	return 0;
 }
 

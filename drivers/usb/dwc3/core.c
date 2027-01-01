@@ -2808,6 +2808,9 @@ int dwc3_pm_resume(struct dwc3 *dwc)
 	struct device *dev = dwc->dev;
 	int		ret = 0;
 
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+
 	pinctrl_pm_select_default_state(dev);
 
 	pm_runtime_disable(dev);

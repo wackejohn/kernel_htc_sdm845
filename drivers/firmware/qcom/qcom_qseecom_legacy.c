@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
@@ -18,6 +19,7 @@
 #define QSEECOM_LEGACY_RESULT_SUCCESS		0
 #define QSEECOM_LEGACY_RESULT_INCOMPLETE	1
 #define QSEECOM_LEGACY_RESULT_BLOCKED_ON_LISTENER	2
+#define QSEOS_VERSION_14			0x14
 
 struct qseecom_legacy_listener {
 	struct list_head node;
@@ -96,11 +98,16 @@ static int qseecom_legacy_release(struct inode *inode, struct file *file)
 static int qseecom_legacy_get_version(unsigned long arg)
 {
 	struct qseecom_qseos_version_req req = {};
-	int ret;
 
-	ret = qcom_scm_qseecom_get_version(&req.qseos_version);
-	if (ret)
-		return ret;
+	/*
+	 * Downstream qseecom separates TZ's QSEE version (e.g. 0x1400000)
+	 * from the driver's QSEOS ABI version (QSEOS_VERSION_14 = 0x14).
+	 * libQSEEComAPI checks handle->qseos_version == 0x14 in
+	 * QSEECom_receive_req() before copying listener requests out of
+	 * the shared buffer; returning 0x1400000 breaks fs_start (POSIX
+	 * file listener) and causes every TA open()/stat() to fail.
+	 */
+	req.qseos_version = QSEOS_VERSION_14;
 
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
@@ -735,14 +742,18 @@ static int qseecom_legacy_send_modfd_cmd(struct qseecom_legacy_context *ctx,
 			cmd, req.cmd_req_len, rsp, req.resp_len, &response);
 	if (!ret)
 		ret = qseecom_legacy_process_response(ctx->client->app_id, &response);
-	pr_debug("qseecom_modfd: app=%u is64=%d clen=%u rlen=%u fd0=%d off0=%u sz0=%zu pa0=%pa ret=%d rsp0=%08x rsp1=%08x\n",
+	pr_debug("qseecom_modfd: app=%u is64=%d clen=%u rlen=%u fd0=%d off0=%u sz0=%zu pa0=%pa ret=%d rsp0=%08x rsp1=%08x ion0=%08x ion1=%08x ion2=%08x ion3=%08x\n",
 			    ctx->client->app_id, is_64, req.cmd_req_len, req.resp_len,
 			    req.ifd_data[0].fd, req.ifd_data[0].cmd_buf_offset,
 			    dmabufs[0] ? dmabufs[0]->size : 0,
 			    tz_ions[0] ? &(phys_addr_t){ qcom_tzmem_to_phys(tz_ions[0]) } : &(phys_addr_t){ 0 },
 			    ret,
 			    req.resp_len >= 4 ? *(u32 *)rsp : 0,
-			    req.resp_len >= 8 ? ((u32 *)rsp)[1] : 0);
+			    req.resp_len >= 8 ? ((u32 *)rsp)[1] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[0] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[1] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[2] : 0,
+			    (tz_ions[0] && dmabufs[0]->size >= 16) ? ((u32 *)tz_ions[0])[3] : 0);
 	if (ret)
 		goto out;
 
@@ -854,14 +865,60 @@ static struct miscdevice qseecom_legacy_device = {
 	.mode = 0660,
 };
 
+static void *qsee_log_buf;
+static struct dentry *qsee_log_dentry;
+
+static ssize_t qsee_log_read(struct file *file, char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	struct qcom_tzmem_pool *pool;
+	u16 wrap, offset;
+	size_t data_sz = SZ_32K - 4;
+	char *buf;
+	int ret;
+
+	if (!qsee_log_buf) {
+		pool = qcom_qseecom_get_tzmem_pool();
+		if (!pool)
+			return -ENODEV;
+		qsee_log_buf = qcom_tzmem_alloc(pool, SZ_32K, GFP_KERNEL);
+		if (!qsee_log_buf)
+			return -ENOMEM;
+		memset(qsee_log_buf, 0, SZ_32K);
+		ret = qcom_scm_qseecom_register_log_buf(qsee_log_buf, SZ_32K);
+		if (ret) {
+			qcom_tzmem_free(qsee_log_buf);
+			qsee_log_buf = NULL;
+			return ret;
+		}
+	}
+
+	wrap = *(u16 *)qsee_log_buf;
+	offset = *((u16 *)qsee_log_buf + 1);
+	if (offset > data_sz)
+		offset = data_sz;
+	buf = (char *)qsee_log_buf + 4;
+	return simple_read_from_buffer(ubuf, count, ppos, buf,
+				       wrap ? data_sz : offset);
+}
+
+static const struct file_operations qsee_log_fops = {
+	.owner = THIS_MODULE,
+	.read = qsee_log_read,
+	.llseek = default_llseek,
+};
+
 static int __init qseecom_legacy_init(void)
 {
+	qsee_log_dentry = debugfs_create_file("qsee_log", 0400, NULL, NULL,
+					      &qsee_log_fops);
 	return misc_register(&qseecom_legacy_device);
 }
 module_init(qseecom_legacy_init);
 
 static void __exit qseecom_legacy_exit(void)
 {
+	debugfs_remove(qsee_log_dentry);
 	misc_deregister(&qseecom_legacy_device);
 }
 module_exit(qseecom_legacy_exit);

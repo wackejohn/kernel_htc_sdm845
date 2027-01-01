@@ -221,6 +221,28 @@ DEFINE_SHOW_ATTRIBUTE(qcom_soc_sleep_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_subsystem_sleep_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_ddr_stats);
 
+/*
+ * SDM845 AOP MSG_RAM sleep-state bitmask and per-subsystem state-change
+ * counters at offset 0x3d4 from 0x0c3f0000 (matching stock HTC rpm_stats.c).
+ */
+static const char * const sdm845_aop_ss_names[] = {
+	"ap", "sp", "aud", "ssc", "aop", "dbg", "gpu", "disp", "cdsp", "mdm",
+};
+
+static int qcom_aop_ss_show(struct seq_file *s, void *unused)
+{
+	void __iomem *reg = s->private;
+	u32 sleep_st = readl_relaxed(reg + 0x3d4);
+	int i;
+
+	seq_printf(s, "sleep_st: 0x%x\n", sleep_st);
+	for (i = 0; i < ARRAY_SIZE(sdm845_aop_ss_names); i++)
+		seq_printf(s, "%s: %u\n", sdm845_aop_ss_names[i],
+			   readl_relaxed(reg + 0x3d8 + i * 4));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_aop_ss);
+
 static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				       const struct stats_config *config)
 {
@@ -339,6 +361,9 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	qcom_create_subsystem_stat_files(root, config);
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, config);
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,sdm845-rpmh-stats"))
+		debugfs_create_file("aop_ss", 0400, root, (__force void *)reg,
+				    &qcom_aop_ss_fops);
 
 	platform_set_drvdata(pdev, root);
 

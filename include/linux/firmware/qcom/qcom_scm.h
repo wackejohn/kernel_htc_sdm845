@@ -194,6 +194,7 @@ int qcom_scm_qseecom_commonlib_load(void *image, size_t image_size,
 				    size_t mdt_size,
 				    struct qcom_scm_qseecom_response *response);
 int qcom_scm_qseecom_app_unload(u32 app_id);
+int qcom_scm_qseecom_register_log_buf(void *buf, size_t size);
 
 #else /* CONFIG_QCOM_QSEECOM */
 

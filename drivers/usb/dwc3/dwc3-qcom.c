@@ -14,6 +14,7 @@
 #include <linux/interconnect.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
+#include <linux/usb/gadget.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
@@ -570,10 +571,15 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 		return;
 	}
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
+	if (next_role == USB_ROLE_DEVICE) {
 		dwc3_qcom_vbus_override_enable(qcom, true);
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget, true);
+	} else {
+		dwc3_qcom_vbus_override_enable(qcom, false);
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget, false);
+	}
 
 	pm_runtime_mark_last_busy(qcom->dev);
 	pm_runtime_put_sync(qcom->dev);

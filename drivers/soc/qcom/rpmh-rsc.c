@@ -25,6 +25,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
+#include <linux/timekeeping.h>
 #include <linux/wait.h>
 
 #include <clocksource/arm_arch_timer.h>
@@ -815,17 +817,29 @@ void rpmh_rsc_write_next_wakeup(struct rsc_drv *drv)
 	if (!drv->tcs[CONTROL_TCS].num_tcs || !drv->genpd_nb.notifier_call)
 		return;
 
-	/* Set highest time when system (timekeeping) is suspended */
-	if (system_state == SYSTEM_SUSPEND)
+	/* Set highest time when system (timekeeping) is suspended or in s2idle */
+	if (system_state == SYSTEM_SUSPEND ||
+	    pm_suspend_target_state != PM_SUSPEND_ON ||
+	    timekeeping_suspended)
 		goto exit;
 
 	/* Find the earliest hrtimer wakeup from online cpus */
 	wakeup = dev_pm_genpd_get_next_hrtimer(drv->dev);
+	if (wakeup == KTIME_MAX)
+		goto exit;
 
 	/* Find the relative wakeup in kernel time scale */
 	now = ktime_get();
-	wakeup = ktime_sub(wakeup, now);
-	wakeup_us = ktime_to_us(wakeup);
+	if (ktime_compare(wakeup, now) <= 0) {
+		wakeup_us = 0;
+	} else {
+		wakeup = ktime_sub(wakeup, now);
+		wakeup_us = ktime_to_us(wakeup);
+	}
+
+	/* Guard against 64-bit overflow in USECS_TO_CYCLES (> ~200s) */
+	if (wakeup_us > 100000000ULL)
+		goto exit;
 
 	/* Convert the wakeup to arch timer scale */
 	wakeup_cycles = USECS_TO_CYCLES(wakeup_us);

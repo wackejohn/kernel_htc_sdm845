@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -28,15 +30,35 @@
 #define PARAM_ADDR_BATT_CURRENT		0x1a2
 
 /* MEMIF */
+#define MEM_INTF_MEM_INTF_CFG		0x450
+#define MEM_INTF_IMA_CTL		0x451
 #define MEM_INTF_IMA_CFG		0x452
+#define MEM_INTF_IMA_OPR_STS		0x454
 #define MEM_INTF_IMA_EXP_STS		0x455
 #define MEM_INTF_IMA_HW_STS		0x456
+#define MEM_INTF_FG_BEAT_COUNT		0x457
 #define MEM_INTF_IMA_ERR_STS		0x45f
 #define MEM_INTF_ADDR_LSB		0x461
 #define MEM_INTF_RD_DATA0		0x467
 #define MEM_INTF_WR_DATA0		0x463
 #define MEM_IF_DMA_STS			0x470
 #define MEM_IF_DMA_CTL			0x471
+
+#define MEM_ACCESS_REQ_BIT		BIT(7)
+#define IACS_SLCT_BIT			BIT(5)
+#define IMA_CTL_MASK			GENMASK(7, 6)
+#define IACS_RDY_BIT			BIT(1)
+#define BEAT_COUNT_MASK			GENMASK(3, 0)
+
+/* FG Gen3 SRAM words (from PMI8998 qpnp-fg-gen3) */
+#define FG_SRAM_NOM_CAP_WORD		58
+#define FG_SRAM_ACT_BATT_CAP_WORD	74
+#define FG_SRAM_CYCLE_COUNT_WORD	75
+#define FG_SRAM_BATT_SOC_WORD		91
+#define FG_SRAM_OCV_WORD		97
+#define FG_SRAM_OCV_OFFSET		2
+
+#define DEFAULT_CHARGE_FULL_DESIGN_UAH	3500000
 
 #define BATT_TEMP_LSB_MASK		GENMASK(7, 0)
 #define BATT_TEMP_MSB_MASK		GENMASK(2, 0)
@@ -50,8 +72,12 @@ struct pmi8998_fg_chip {
 	struct power_supply *batt_psy;
 	struct power_supply *chg_psy;
 	int status;
+	int charge_full_design_uah;
+	struct mutex sram_lock;
 	struct delayed_work status_changed_work;
 };
+
+static int pmi8998_fg_clear_ima(struct pmi8998_fg_chip *chip, bool check_hw_sts);
 
 /*
  * IO functions
@@ -338,6 +364,187 @@ static int pmi8998_fg_set_temp_thresholds(struct pmi8998_fg_chip *chip)
 	return 0;
 }
 
+static int pmi8998_fg_check_iacs_ready(struct pmi8998_fg_chip *chip)
+{
+	int tries = 50;
+	u8 opr_sts = 0;
+	int ret;
+
+	usleep_range(30, 40);
+	while (tries--) {
+		ret = pmi8998_fg_read(chip, &opr_sts, MEM_INTF_IMA_OPR_STS, 1);
+		if (ret)
+			return ret;
+		if (opr_sts & IACS_RDY_BIT)
+			return 0;
+		usleep_range(2000, 3000);
+	}
+
+	pmi8998_fg_clear_ima(chip, false);
+	return -EBUSY;
+}
+
+static int pmi8998_fg_sram_read(struct pmi8998_fg_chip *chip, u16 word,
+				u8 offset, u8 *val, int len)
+{
+	u8 addr_buf[2] = { word & 0xff, 0 };
+	u8 start_beat, end_beat;
+	int tries, ret = -EIO;
+
+	if (offset + len > 4)
+		return -EINVAL;
+
+	mutex_lock(&chip->sram_lock);
+
+	for (tries = 0; tries < 3; tries++) {
+		ret = pmi8998_fg_clear_ima(chip, true);
+		if (ret == -EAGAIN)
+			continue;
+		if (ret)
+			break;
+
+		/* Request IMA access */
+		ret = pmi8998_fg_masked_write(chip, MEM_INTF_MEM_INTF_CFG,
+					      MEM_ACCESS_REQ_BIT | IACS_SLCT_BIT,
+					      MEM_ACCESS_REQ_BIT | IACS_SLCT_BIT);
+		if (ret)
+			break;
+
+		/* Single-word read mode */
+		ret = pmi8998_fg_masked_write(chip, MEM_INTF_IMA_CTL,
+					      IMA_CTL_MASK, 0);
+		if (ret)
+			break;
+
+		ret = pmi8998_fg_check_iacs_ready(chip);
+		if (ret)
+			continue;
+
+		ret = pmi8998_fg_read(chip, &start_beat, MEM_INTF_FG_BEAT_COUNT, 1);
+		if (ret)
+			break;
+		start_beat &= BEAT_COUNT_MASK;
+
+		ret = pmi8998_fg_write(chip, addr_buf, MEM_INTF_ADDR_LSB, 2);
+		if (ret)
+			break;
+
+		ret = pmi8998_fg_check_iacs_ready(chip);
+		if (ret)
+			continue;
+
+		ret = pmi8998_fg_read(chip, val, MEM_INTF_RD_DATA0 + offset, len);
+		if (ret)
+			break;
+
+		ret = pmi8998_fg_clear_ima(chip, false);
+		if (ret == -EAGAIN)
+			continue;
+		if (ret)
+			break;
+
+		ret = pmi8998_fg_read(chip, &end_beat, MEM_INTF_FG_BEAT_COUNT, 1);
+		if (ret)
+			break;
+		end_beat &= BEAT_COUNT_MASK;
+
+		if (start_beat == end_beat) {
+			ret = 0;
+			break;
+		}
+		ret = -EAGAIN;
+	}
+
+	/* Release IMA access */
+	pmi8998_fg_masked_write(chip, MEM_INTF_MEM_INTF_CFG,
+				MEM_ACCESS_REQ_BIT | IACS_SLCT_BIT, 0);
+
+	mutex_unlock(&chip->sram_lock);
+	return ret;
+}
+
+static int pmi8998_fg_get_charge_full(struct pmi8998_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	u16 cap_mah;
+	int ret;
+
+	ret = pmi8998_fg_sram_read(chip, FG_SRAM_ACT_BATT_CAP_WORD, 0, buf, 2);
+	if (!ret) {
+		cap_mah = buf[0] | (buf[1] << 8);
+		if (cap_mah >= 500 && cap_mah <= 6000) {
+			*val = (int)cap_mah * 1000;
+			return 0;
+		}
+	}
+
+	ret = pmi8998_fg_sram_read(chip, FG_SRAM_NOM_CAP_WORD, 0, buf, 2);
+	if (!ret) {
+		cap_mah = buf[0] | (buf[1] << 8);
+		if (cap_mah >= 500 && cap_mah <= 6000) {
+			*val = (int)cap_mah * 1000;
+			return 0;
+		}
+	}
+
+	*val = chip->charge_full_design_uah;
+	return 0;
+}
+
+static int pmi8998_fg_get_charge_counter(struct pmi8998_fg_chip *chip, int *val)
+{
+	u8 buf[4];
+	u32 batt_soc;
+	int full_uah, ret;
+
+	ret = pmi8998_fg_get_charge_full(chip, &full_uah);
+	if (ret)
+		return ret;
+
+	ret = pmi8998_fg_sram_read(chip, FG_SRAM_BATT_SOC_WORD, 0, buf, 4);
+	if (ret) {
+		int cap;
+
+		ret = pmi8998_fg_get_capacity(chip, &cap);
+		if (ret)
+			return ret;
+		*val = div_u64((u64)full_uah * cap, 100);
+		return 0;
+	}
+
+	batt_soc = buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24);
+	*val = div_u64((u64)batt_soc * full_uah, 0xFFFFFFFFULL);
+	return 0;
+}
+
+static int pmi8998_fg_get_ocv(struct pmi8998_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	u16 raw;
+	int ret;
+
+	ret = pmi8998_fg_sram_read(chip, FG_SRAM_OCV_WORD, FG_SRAM_OCV_OFFSET, buf, 2);
+	if (ret)
+		return ret;
+
+	raw = (buf[0] | (buf[1] << 8)) & 0x7FFF;
+	*val = div_u64((u64)raw * 244141, 1000);
+	return 0;
+}
+
+static int pmi8998_fg_get_cycle_count(struct pmi8998_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = pmi8998_fg_sram_read(chip, FG_SRAM_CYCLE_COUNT_WORD, 0, buf, 2);
+	if (ret)
+		return ret;
+
+	*val = buf[0] | (buf[1] << 8);
+	return 0;
+}
+
 /*
  * Battery power supply
  */
@@ -346,8 +553,13 @@ static enum power_supply_property pmi8998_fg_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_TEMP_MIN,
@@ -432,11 +644,42 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 		else
 			ret = pmi8998_fg_get_capacity(chip, &val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		if (pmi8998_fg_charger_status(chip) == POWER_SUPPLY_STATUS_FULL) {
+			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+		} else {
+			ret = pmi8998_fg_get_capacity(chip, &temp);
+			if (ret)
+				break;
+			if (temp >= 100)
+				val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+			else if (temp >= 80)
+				val->intval = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
+			else if (temp >= 20)
+				val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+			else if (temp >= 5)
+				val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
+			else
+				val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+		}
+		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = pmi8998_fg_get_current(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = pmi8998_fg_get_voltage(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		ret = pmi8998_fg_get_ocv(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		ret = pmi8998_fg_get_charge_full(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		ret = pmi8998_fg_get_charge_counter(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		ret = pmi8998_fg_get_cycle_count(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -458,12 +701,18 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static void pmi8998_fg_external_power_changed(struct power_supply *psy)
+{
+	power_supply_changed(psy);
+}
+
 static const struct power_supply_desc batt_psy_desc = {
 	.name = "qcom-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = pmi8998_fg_props,
 	.num_properties = ARRAY_SIZE(pmi8998_fg_props),
 	.get_property = pmi8998_fg_get_property,
+	.external_power_changed = pmi8998_fg_external_power_changed,
 };
 
 /*
@@ -634,6 +883,8 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	chip->dev = &pdev->dev;
+	mutex_init(&chip->sram_lock);
+	chip->charge_full_design_uah = DEFAULT_CHARGE_FULL_DESIGN_UAH;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap) {
@@ -697,6 +948,16 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 	ret = pmi8998_fg_set_temp_thresholds(chip);
 	if (ret)
 		return ret;
+
+	{
+		struct power_supply_battery_info *info;
+
+		if (!power_supply_get_battery_info(chip->batt_psy, &info)) {
+			if (info->charge_full_design_uah > 0)
+				chip->charge_full_design_uah = info->charge_full_design_uah;
+			power_supply_put_battery_info(chip->batt_psy, info);
+		}
+	}
 
 	platform_set_drvdata(pdev, chip);
 

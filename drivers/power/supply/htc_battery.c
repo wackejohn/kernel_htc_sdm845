@@ -54,6 +54,16 @@
 #define CHG_LIMIT_BIT_TALK			BIT(0)
 #define CHG_LIMIT_BIT_NET_TALK			BIT(4)
 
+/* HTC battery extension bitmask (matches Stock htc_battery.h) */
+#define HTC_EXT_UNKNOWN_USB_CHARGER		BIT(0)
+#define HTC_EXT_CHG_UNDER_RATING		BIT(1)
+#define HTC_EXT_CHG_SAFTY_TIMEOUT		BIT(2)
+#define HTC_EXT_CHG_FULL_EOC_STOP		BIT(3)
+#define HTC_EXT_BAD_CABLE_USED			BIT(4)
+#define HTC_EXT_QUICK_CHARGER_USED		BIT(5)
+#define HTC_EXT_USB_OVERHEAT			BIT(6)
+#define HTC_EXT_AI_CHARGING			BIT(8)
+
 enum {
 	HEALTH_COOL3,
 	HEALTH_COOL2,
@@ -552,9 +562,41 @@ static ssize_t usb_overheat_show(struct device *dev,
 {
 	struct htc_battery *hb = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", hb->usb_overheat);
+	return sysfs_emit(buf, "%d\n", hb->usb_overheat || hb->htc_usb_overheat);
 }
 static DEVICE_ATTR_RO(usb_overheat);
+
+static ssize_t htc_extension_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct htc_battery *hb = dev_get_drvdata(dev);
+	unsigned int ext = 0;
+	int online = 0, status = 0, usb_type = 0;
+	int vbus_uv = 0, cur_ua = 0;
+
+	htc_batt_get(hb->chg_psy, POWER_SUPPLY_PROP_ONLINE, &online);
+	htc_batt_get(hb->batt_psy, POWER_SUPPLY_PROP_STATUS, &status);
+	if (status == POWER_SUPPLY_STATUS_FULL)
+		ext |= HTC_EXT_CHG_FULL_EOC_STOP;
+
+	if (online) {
+		htc_batt_get(hb->chg_psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
+		htc_batt_get(hb->chg_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbus_uv);
+		htc_batt_get(hb->chg_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &cur_ua);
+		if (usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)
+			ext |= HTC_EXT_UNKNOWN_USB_CHARGER;
+		/* Quick charge: HVDCP/PD (>6.5V) or high-wattage (>=10W) */
+		if (vbus_uv >= 6500000 ||
+		    ((u64)(vbus_uv / 1000) * (u64)(cur_ua / 1000) >= 10000000ULL))
+			ext |= HTC_EXT_QUICK_CHARGER_USED;
+	}
+
+	if (hb->usb_overheat || hb->htc_usb_overheat)
+		ext |= HTC_EXT_USB_OVERHEAT;
+
+	return sysfs_emit(buf, "%u\n", ext);
+}
+static DEVICE_ATTR_RO(htc_extension);
 
 static struct attribute *htc_batt_attrs[] = {
 	&dev_attr_phone_call.attr,
@@ -562,6 +604,7 @@ static struct attribute *htc_batt_attrs[] = {
 	&dev_attr_thermal_limit_ma.attr,
 	&dev_attr_screen_limit.attr,
 	&dev_attr_usb_overheat.attr,
+	&dev_attr_htc_extension.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(htc_batt);
