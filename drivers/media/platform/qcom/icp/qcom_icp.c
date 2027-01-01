@@ -16,6 +16,7 @@
 #include <linux/scatterlist.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
@@ -203,6 +204,8 @@ struct qcom_icp {
 	struct device_link **pd_links;
 	int num_pds;
 
+	struct icc_path *icc_sf;
+
 	struct iommu_domain *domain;
 	struct icp_region fw_reg;
 	struct icp_region shmem_reg;
@@ -245,10 +248,19 @@ static int icp_alloc_region(struct qcom_icp *icp, struct icp_region *reg,
 		goto err_pages;
 	}
 
+	int prot = IOMMU_READ | IOMMU_WRITE;
+	/*
+	 * A5 CPU (SID 0x107a) fetches firmware instructions as Privileged (PNU=1),
+	 * requiring IOMMU_PRIV on FW, whereas BPS_CDM/IPE DMA engines (SID 0x1030)
+	 * read SHMEM/HEAP as Unprivileged (PNU=0), which faults if IOMMU_PRIV is set.
+	 */
+	if (iova == ICP_IOVA_FW_BASE)
+		prot |= IOMMU_PRIV;
+
 	for (i = 0; i < nr_pages; i++) {
 		ret = iommu_map(icp->domain, iova + (unsigned long)i * PAGE_SIZE,
 				page_to_phys(reg->pages[i]), PAGE_SIZE,
-				IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+				prot, GFP_KERNEL);
 		if (ret)
 			goto err_unmap;
 		mapped++;
@@ -601,6 +613,12 @@ static int qcom_icp_boot_locked(struct qcom_icp *icp)
 		return ret;
 	}
 
+	if (icp->icc_sf) {
+		ret = icc_set_bw(icp->icc_sf, 400000, 1000000);
+		if (ret)
+			dev_warn(icp->dev, "Failed to vote CAMNOC_SF bandwidth: %d\n", ret);
+	}
+
 	ret = qcom_icp_load_fw(icp);
 	if (ret)
 		goto err_clks;
@@ -688,26 +706,18 @@ static ssize_t dbg_show(struct device *dev, struct device_attribute *attr, char 
 	struct qcom_icp *icp = dev_get_drvdata(dev);
 	struct hfi_qtbl *qtbl = icp->shmem_reg.vaddr + SHMEM_OFF_QTBL;
 	u8 *dbg = icp->shmem_reg.vaddr + SHMEM_OFF_DBG_Q;
-	u32 wr_bytes = min_t(u32, qtbl->q_hdr[2].qhdr_write_idx * 4, PAGE_SIZE - 1);
+	u32 total_bytes = min_t(u32, qtbl->q_hdr[2].qhdr_write_idx * 4, ICP_DBG_Q_BYTES);
+	u32 start = (total_bytes > 3600) ? (total_bytes - 3600) : 0;
 	u32 i, out = 0;
 
 	if (!icp->booted)
 		return sysfs_emit(buf, "not booted\n");
 
 	out += scnprintf(buf + out, PAGE_SIZE - out,
-			 "CSR: ctrl=0x%x int_en=0x%x int_st=0x%x h2i=0x%x a5=0x%x | QGIC: ctlr=0x%x en0=0x%x pend0=0x%x en1=0x%x pend1=0x%x\n",
-			 readl(icp->csr_base + HFI_REG_A5_CSR_A5_CONTROL),
-			 readl(icp->csr_base + HFI_REG_A5_CSR_A2HOSTINTEN),
-			 readl(icp->csr_base + HFI_REG_A5_CSR_A2HOSTINTSTATUS),
-			 readl(icp->csr_base + HFI_REG_A5_CSR_HOST2ICPINT),
-			 readl(icp->csr_base + HFI_REG_A5_CSR_A5_STATUS),
-			 readl(icp->qgic_base + 0x000),
-			 readl(icp->qgic_base + 0x100),
-			 readl(icp->qgic_base + 0x200),
-			 readl(icp->qgic_base + 0x104),
-			 readl(icp->qgic_base + 0x204));
+			 "ICP_DBG: booted=%d DBG_WR=%u\n",
+			 icp->booted, total_bytes);
 
-	for (i = 0; i < wr_bytes && out < PAGE_SIZE - 1; i++) {
+	for (i = start; i < total_bytes && out < PAGE_SIZE - 1; i++) {
 		char c = dbg[i];
 		if ((c >= 32 && c <= 126) || c == '\n' || c == '\t')
 			buf[out++] = c;
@@ -905,6 +915,15 @@ static int qcom_icp_probe(struct platform_device *pdev)
 	icp->num_clks = devm_clk_bulk_get_all(dev, &icp->clks);
 	if (icp->num_clks < 0)
 		return dev_err_probe(dev, icp->num_clks, "Failed to get clocks\n");
+
+	icp->icc_sf = devm_of_icc_get(dev, "camnoc-sf");
+	if (IS_ERR(icp->icc_sf)) {
+		if (PTR_ERR(icp->icc_sf) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_warn(dev, "Optional camnoc-sf interconnect unavailable: %ld\n",
+			 PTR_ERR(icp->icc_sf));
+		icp->icc_sf = NULL;
+	}
 
 	/* Attach all power domains (TITAN_TOP_GDSC, BPS_GDSC, IPE_0_GDSC) */
 	icp->num_pds = of_count_phandle_with_args(dev->of_node, "power-domains",

@@ -57,6 +57,8 @@ struct vl53l0x_data {
 	struct regulator *vdd_supply;
 	struct gpio_desc *reset_gpio;
 	struct iio_trigger *trig;
+	struct mutex lock;
+	bool powered;
 };
 
 static int vl53l0x_clear_irq(struct vl53l0x_data *data)
@@ -139,6 +141,49 @@ static int vl53l0x_configure_irq(struct i2c_client *client,
 	return ret;
 }
 
+static void vl53l0x_power_off(void *_data)
+{
+	struct vl53l0x_data *data = _data;
+
+	if (!data->powered)
+		return;
+
+	gpiod_set_value_cansleep(data->reset_gpio, 1);
+
+	regulator_disable(data->vdd_supply);
+	data->powered = false;
+}
+
+static int vl53l0x_power_on(struct vl53l0x_data *data)
+{
+	int ret;
+
+	if (data->powered)
+		return 0;
+
+	ret = regulator_enable(data->vdd_supply);
+	if (ret)
+		return ret;
+
+	gpiod_set_value_cansleep(data->reset_gpio, 0);
+
+	usleep_range(3200, 5000);
+
+	if (data->client->irq) {
+		ret = i2c_smbus_write_byte_data(data->client,
+				VL_REG_SYSTEM_INTERRUPT_CONFIG_GPIO,
+				VL_REG_SYSTEM_INTERRUPT_GPIO_NEW_SAMPLE_READY);
+		if (ret < 0) {
+			gpiod_set_value_cansleep(data->reset_gpio, 1);
+			regulator_disable(data->vdd_supply);
+			return ret;
+		}
+	}
+
+	data->powered = true;
+	return 0;
+}
+
 static int vl53l0x_read_proximity(struct vl53l0x_data *data,
 				  const struct iio_chan_spec *chan,
 				  int *val)
@@ -149,47 +194,65 @@ static int vl53l0x_read_proximity(struct vl53l0x_data *data,
 	int ret;
 	unsigned long time_left;
 
+	mutex_lock(&data->lock);
+	ret = vl53l0x_power_on(data);
+	if (ret < 0) {
+		mutex_unlock(&data->lock);
+		return ret;
+	}
+
 	ret = i2c_smbus_write_byte_data(client, VL_REG_SYSRANGE_START, 1);
 	if (ret < 0)
-		return ret;
+		goto out_power_off;
 
 	if (data->client->irq) {
 		reinit_completion(&data->completion);
 
 		time_left = wait_for_completion_timeout(&data->completion, HZ/10);
-		if (time_left == 0)
-			return -ETIMEDOUT;
+		if (time_left == 0) {
+			ret = -ETIMEDOUT;
+			goto out_power_off;
+		}
 
 		ret = vl53l0x_clear_irq(data);
 		if (ret < 0)
-			return ret;
+			goto out_power_off;
 	} else {
 		do {
 			ret = i2c_smbus_read_byte_data(client,
 					       VL_REG_RESULT_RANGE_STATUS);
 			if (ret < 0)
-				return ret;
+				goto out_power_off;
 
 			if (ret & VL_REG_RESULT_RANGE_STATUS_COMPLETE)
 				break;
 
 			usleep_range(1000, 5000);
 		} while (--tries);
-		if (!tries)
-			return -ETIMEDOUT;
+		if (!tries) {
+			ret = -ETIMEDOUT;
+			goto out_power_off;
+		}
 	}
 
 	ret = i2c_smbus_read_i2c_block_data(client, VL_REG_RESULT_RANGE_STATUS,
 					    12, buffer);
 	if (ret < 0)
-		return ret;
-	else if (ret != 12)
-		return -EREMOTEIO;
+		goto out_power_off;
+	else if (ret != 12) {
+		ret = -EREMOTEIO;
+		goto out_power_off;
+	}
 
 	/* Values should be between 30~1200 in millimeters. */
 	*val = get_unaligned_be16(&buffer[10]);
+	ret = 0;
 
-	return 0;
+out_power_off:
+	vl53l0x_power_off(data);
+	mutex_unlock(&data->lock);
+
+	return ret;
 }
 
 static const struct iio_chan_spec vl53l0x_channels[] = {
@@ -249,36 +312,24 @@ static const struct iio_info vl53l0x_info = {
 	.validate_trigger = vl53l0x_validate_trigger,
 };
 
-static void vl53l0x_power_off(void *_data)
-{
-	struct vl53l0x_data *data = _data;
-
-	gpiod_set_value_cansleep(data->reset_gpio, 1);
-
-	regulator_disable(data->vdd_supply);
-}
-
-static int vl53l0x_power_on(struct vl53l0x_data *data)
-{
-	int ret;
-
-	ret = regulator_enable(data->vdd_supply);
-	if (ret)
-		return ret;
-
-	gpiod_set_value_cansleep(data->reset_gpio, 0);
-
-	usleep_range(3200, 5000);
-
-	return 0;
-}
-
 static int vl53l0x_buffer_postenable(struct iio_dev *indio_dev)
 {
 	struct vl53l0x_data *data = iio_priv(indio_dev);
+	int ret;
 
-	return i2c_smbus_write_byte_data(data->client, VL_REG_SYSRANGE_START,
-						VL53L0X_CONTINUOUS_MODE);
+	mutex_lock(&data->lock);
+	ret = vl53l0x_power_on(data);
+	if (ret) {
+		mutex_unlock(&data->lock);
+		return ret;
+	}
+
+	ret = i2c_smbus_write_byte_data(data->client, VL_REG_SYSRANGE_START,
+					VL53L0X_CONTINUOUS_MODE);
+	if (ret < 0)
+		vl53l0x_power_off(data);
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static int vl53l0x_buffer_postdisable(struct iio_dev *indio_dev)
@@ -286,16 +337,23 @@ static int vl53l0x_buffer_postdisable(struct iio_dev *indio_dev)
 	struct vl53l0x_data *data = iio_priv(indio_dev);
 	int ret;
 
+	mutex_lock(&data->lock);
 	ret = i2c_smbus_write_byte_data(data->client, VL_REG_SYSRANGE_START,
 						VL53L0X_SINGLE_MODE);
-	if (ret < 0)
+	if (ret < 0) {
+		vl53l0x_power_off(data);
+		mutex_unlock(&data->lock);
 		return ret;
+	}
 
 	/* Let the ongoing reading finish */
 	reinit_completion(&data->completion);
 	wait_for_completion_timeout(&data->completion, HZ / 10);
 
-	return vl53l0x_clear_irq(data);
+	ret = vl53l0x_clear_irq(data);
+	vl53l0x_power_off(data);
+	mutex_unlock(&data->lock);
+	return ret;
 }
 
 static const struct iio_buffer_setup_ops iio_triggered_buffer_setup_ops = {
@@ -319,6 +377,7 @@ static int vl53l0x_probe(struct i2c_client *client)
 
 	data = iio_priv(indio_dev);
 	data->client = client;
+	mutex_init(&data->lock);
 	i2c_set_clientdata(client, indio_dev);
 
 	if (!i2c_check_functionality(client->adapter,
@@ -389,6 +448,9 @@ static int vl53l0x_probe(struct i2c_client *client)
 		if (ret)
 			return ret;
 	}
+
+	/* Keep ToF sensor powered down when idle to save standby power */
+	vl53l0x_power_off(data);
 
 	return devm_iio_device_register(&client->dev, indio_dev);
 }

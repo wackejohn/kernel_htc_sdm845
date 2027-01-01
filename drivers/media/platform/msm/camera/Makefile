@@ -1,0 +1,24 @@
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/compat_include
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_sync
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_req_mgr
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_core
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_utils
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_sensor_module/cam_sensor_utils
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_sensor_module/cam_cci
+subdir-ccflags-y += -I$(srctree)/drivers/media/platform/msm/camera/cam_isp/isp_hw_mgr
+subdir-ccflags-y += -include $(srctree)/drivers/media/platform/msm/camera/compat_include/cam_compat.h
+subdir-ccflags-y += -Wno-error
+
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_req_mgr/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_utils/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_core/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_sync/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_smmu/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_cpas/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_cdm/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_isp/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_sensor_module/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_icp/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_jpeg/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_fd/
+obj-$(CONFIG_SPECTRA_CAMERA) += cam_lrme/

@@ -3,6 +3,7 @@
  * Copyright (c) 2012-2016, The Linux Foundation. All rights reserved.
  * Copyright (C) 2017 Linaro Ltd.
  */
+#include <linux/dma-buf.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -512,9 +513,14 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	fdata.clnt_data = vbuf->vb2_buf.index;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		u32 data_off = vb->planes[0].data_offset;
+		u32 payload = vb2_get_plane_payload(vb, 0);
+
 		fdata.buffer_type = HFI_BUFFER_INPUT;
-		fdata.filled_len = vb2_get_plane_payload(vb, 0);
-		fdata.offset = vb->planes[0].data_offset;
+		fdata.offset = 0;
+		fdata.device_addr = buf->dma_addr + data_off;
+		fdata.alloc_len = (buf->size > data_off) ? (buf->size - data_off) : 0;
+		fdata.filled_len = (payload > data_off) ? (payload - data_off) : 0;
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
@@ -1480,6 +1486,15 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
 
+	/*
+	 * SDM845 Venus is non-coherent; vb2 skips cache sync on reused DMABUF
+	 * slots, so flush CPU-written bitstream caches before Venus DMA reads.
+	 */
+	if (vb->memory == VB2_MEMORY_DMABUF &&
+	    V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) &&
+	    vb->planes[0].dbuf)
+		dma_buf_end_cpu_access(vb->planes[0].dbuf, DMA_TO_DEVICE);
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_prepare);
@@ -1860,3 +1875,5 @@ int venus_helper_set_stride(struct venus_inst *inst,
 	return hfi_session_set_property(inst, ptype, &plane_actual_info);
 }
 EXPORT_SYMBOL_GPL(venus_helper_set_stride);
+
+MODULE_IMPORT_NS("DMA_BUF");
