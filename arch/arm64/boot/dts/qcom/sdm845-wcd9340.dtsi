@@ -30,7 +30,7 @@
 			#interrupt-cells = <1>;
 
 			clock-names = "extclk";
-			clocks = <&rpmhcc RPMH_LN_BB_CLK2>;
+			clocks = <&rpmhcc RPMH_LN_BB_CLK2_A>;
 
 			#clock-cells = <0>;
 			clock-frequency = <9600000>;

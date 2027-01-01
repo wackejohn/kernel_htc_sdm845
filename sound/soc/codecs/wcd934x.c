@@ -28,6 +28,7 @@
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
 #include "wcd-mbhc-v2.h"
+#include "wcd934x-usonic-anc.h"
 
 #include <dt-bindings/sound/qcom,wcd934x.h>
 
@@ -568,6 +569,13 @@ struct wcd934x_codec {
 	/* HTC: which way round the plug is, and the headset mic's own bias */
 	struct gpio_desc *usb_position_gpio;
 	struct gpio_desc *ext_micbias_gpio;
+	/* WCD9340 hardware ANC (HTC USonic Type-C ANC headset) */
+	bool anc_func;
+	u32 anc_slot;
+	u8 anc0_ff_a_gain;
+	u8 anc1_ff_a_gain;
+	struct delayed_work hph_anc_dwork;
+	struct mutex anc_lock;
 };
 
 #define to_wcd934x_codec(_hw) container_of(_hw, struct wcd934x_codec, hw)
@@ -2717,8 +2725,12 @@ static void wcd934x_wcd_mbhc_qfuse_cal(struct snd_soc_component *component,
 		*z_val = ((*z_val) * 10000) / q1_cal;
 }
 
-static void wcd934x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
-					    uint32_t *zl, uint32_t *zr)
+#if IS_ENABLED(CONFIG_TYPEC)
+static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component);
+#endif
+
+static void __wcd934x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+					      uint32_t *zl, uint32_t *zr)
 {
 	struct wcd934x_codec *wcd934x = dev_get_drvdata(component->dev);
 	s16 reg0, reg1, reg2, reg3, reg4;
@@ -2888,6 +2900,29 @@ zdet_complete:
 		regmap_update_bits(wcd934x->regmap, WCD934X_ANA_MBHC_ELECT, 0x80, 0x80);
 }
 
+static void wcd934x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+					    uint32_t *zl, uint32_t *zr)
+{
+	__wcd934x_wcd_mbhc_calc_impedance(component, zl, zr);
+
+#if IS_ENABLED(CONFIG_TYPEC)
+	{
+		struct wcd934x_codec *wcd934x = dev_get_drvdata(component->dev);
+
+		if (wcd934x->typec_analog_mux &&
+		    (*zl == 0 || *zr == 0 || *zl > 1000 || *zr > 1000)) {
+			dev_info(wcd934x->dev,
+				 "Abnormal HPH impedance (L=%u R=%u) on Type-C analog headset, swapping GND/MIC orientation\n",
+				 *zl, *zr);
+			if (wcd934x_swap_gnd_mic(component)) {
+				fsleep(50000);
+				__wcd934x_wcd_mbhc_calc_impedance(component, zl, zr);
+			}
+		}
+	}
+#endif
+}
+
 static void wcd934x_mbhc_gnd_det_ctrl(struct snd_soc_component *component,
 			bool enable)
 {
@@ -3043,13 +3078,19 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 	if (wcd934x_mbhc_init(component))
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
 
+	snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), "ANC HPHL");
+	snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(component), "ANC HPHR");
+
 	return 0;
 }
+
+static void wcd934x_anc_disable(struct wcd934x_codec *wcd);
 
 static void wcd934x_comp_remove(struct snd_soc_component *comp)
 {
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
 
+	wcd934x_anc_disable(wcd);
 	wcd934x_mbhc_deinit(comp);
 	wcd_clsh_ctrl_free(wcd->clsh_ctrl);
 }
@@ -3203,6 +3244,10 @@ static int wcd934x_compander_set(struct snd_kcontrol *kc,
 	int comp = ((struct soc_mixer_control *)kc->private_value)->shift;
 	int value = ucontrol->value.integer.value[0];
 	int sel;
+
+	if (wcd->anc_func && value &&
+	    (comp == COMPANDER_1 || comp == COMPANDER_2))
+		return 0;
 
 	if (wcd->comp_enabled[comp] == value)
 		return 0;
@@ -3935,6 +3980,277 @@ static const struct snd_kcontrol_new aif3_slim_cap_mixer[] = {
 		       slim_tx_mixer_get, slim_tx_mixer_put),
 };
 
+static const char * const wcd934x_anc_func_text[] = {
+	"OFF", "ON"
+};
+
+static const struct soc_enum wcd934x_anc_func_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(wcd934x_anc_func_text),
+			    wcd934x_anc_func_text);
+
+static const char * const anc0_fb_mux_text[] = {
+	"ZERO", "ANC_IN_HPHL", "ANC_IN_EAR", "ANC_IN_EAR_SPKR", "ANC_IN_LO1"
+};
+
+static const char * const anc1_fb_mux_text[] = {
+	"ZERO", "ANC_IN_HPHR", "ANC_IN_LO2"
+};
+
+static SOC_ENUM_SINGLE_DECL(tx_adc_mux10_enum,
+			    WCD934X_CDC_TX_INP_MUX_ADC_MUX1_CFG1, 4,
+			    adc_mux_text);
+static const struct snd_kcontrol_new tx_adc_mux10_mux =
+	SOC_DAPM_ENUM("ADC MUX10", tx_adc_mux10_enum);
+
+static SOC_ENUM_SINGLE_DECL(tx_adc_mux12_enum,
+			    WCD934X_CDC_TX_INP_MUX_ADC_MUX3_CFG1, 4,
+			    adc_mux_text);
+static const struct snd_kcontrol_new tx_adc_mux12_mux =
+	SOC_DAPM_ENUM("ADC MUX12", tx_adc_mux12_enum);
+
+static SOC_ENUM_SINGLE_DECL(tx_amic_mux10_enum,
+			    WCD934X_CDC_TX_INP_MUX_ADC_MUX10_CFG0, 0,
+			    amic_mux_text);
+static const struct snd_kcontrol_new tx_amic_mux10_mux =
+	SOC_DAPM_ENUM("AMIC MUX10", tx_amic_mux10_enum);
+
+static SOC_ENUM_SINGLE_DECL(tx_amic_mux12_enum,
+			    WCD934X_CDC_TX_INP_MUX_ADC_MUX12_CFG0, 0,
+			    amic_mux_text);
+static const struct snd_kcontrol_new tx_amic_mux12_mux =
+	SOC_DAPM_ENUM("AMIC MUX12", tx_amic_mux12_enum);
+
+static SOC_ENUM_SINGLE_DECL(anc0_fb_enum,
+			    WCD934X_CDC_RX_INP_MUX_ANC_CFG0, 0,
+			    anc0_fb_mux_text);
+static const struct snd_kcontrol_new anc0_fb_mux =
+	SOC_DAPM_ENUM("ANC0 FB MUX", anc0_fb_enum);
+
+static SOC_ENUM_SINGLE_DECL(anc1_fb_enum,
+			    WCD934X_CDC_RX_INP_MUX_ANC_CFG0, 3,
+			    anc1_fb_mux_text);
+static const struct snd_kcontrol_new anc1_fb_mux =
+	SOC_DAPM_ENUM("ANC1 FB MUX", anc1_fb_enum);
+
+static const struct snd_kcontrol_new anc_hphl_pa_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+
+static const struct snd_kcontrol_new anc_hphr_pa_switch =
+	SOC_DAPM_SINGLE("Switch", SND_SOC_NOPM, 0, 1, 0);
+
+static void wcd934x_hph_anc_update_callback(struct work_struct *work)
+{
+	struct wcd934x_codec *wcd =
+		container_of(work, struct wcd934x_codec, hph_anc_dwork.work);
+	struct regmap *regmap = wcd->regmap;
+	int gain;
+
+	mutex_lock(&wcd->anc_lock);
+	if (!wcd->anc_func) {
+		mutex_unlock(&wcd->anc_lock);
+		return;
+	}
+
+	/* Smoothly ramp FF_A gain from 0 to target to avoid audible pop */
+	for (gain = 1; gain <= wcd->anc0_ff_a_gain || gain <= wcd->anc1_ff_a_gain; gain++) {
+		if (!wcd->anc_func)
+			break;
+		regmap_write(regmap, WCD934X_CDC_ANC0_FF_A_GAIN_CTL,
+			     min_t(int, gain, wcd->anc0_ff_a_gain));
+		regmap_write(regmap, WCD934X_CDC_ANC1_FF_A_GAIN_CTL,
+			     min_t(int, gain, wcd->anc1_ff_a_gain));
+		usleep_range(5000, 5500);
+	}
+	mutex_unlock(&wcd->anc_lock);
+}
+
+static void wcd934x_anc_enable(struct wcd934x_codec *wcd)
+{
+	struct snd_soc_component *comp = wcd->component;
+	struct snd_soc_dapm_context *dapm;
+	struct regmap *regmap = wcd->regmap;
+	unsigned int val;
+	size_t i;
+
+	if (!comp)
+		return;
+
+	dapm = snd_soc_component_to_dapm(comp);
+
+	mutex_lock(&wcd->anc_lock);
+	if (wcd->anc_func) {
+		mutex_unlock(&wcd->anc_lock);
+		return;
+	}
+	wcd->anc_func = true;
+
+	/* Compander must be disabled during hardware ANC to avoid phase pumping / pops */
+	wcd->comp_enabled[COMPANDER_1] = 0;
+	wcd->comp_enabled[COMPANDER_2] = 0;
+	regmap_update_bits(regmap, WCD934X_HPH_L_EN,
+			   WCD934X_HPH_GAIN_SRC_SEL_MASK,
+			   WCD934X_HPH_GAIN_SRC_SEL_REGISTER);
+	regmap_update_bits(regmap, WCD934X_HPH_R_EN,
+			   WCD934X_HPH_GAIN_SRC_SEL_MASK,
+			   WCD934X_HPH_GAIN_SRC_SEL_REGISTER);
+
+	/* Route AMIC3 (Right ANC) -> ADC MUX10, AMIC4 (Left ANC) -> ADC MUX12 */
+	regmap_update_bits(regmap, WCD934X_CDC_TX_INP_MUX_ADC_MUX1_CFG1,
+			   0x30, 0x10);
+	regmap_update_bits(regmap, WCD934X_CDC_TX_INP_MUX_ADC_MUX10_CFG0,
+			   0x07, 0x03);
+	regmap_update_bits(regmap, WCD934X_CDC_TX_INP_MUX_ADC_MUX3_CFG1,
+			   0x30, 0x10);
+	regmap_update_bits(regmap, WCD934X_CDC_TX_INP_MUX_ADC_MUX12_CFG0,
+			   0x07, 0x04);
+	/* Route ANC0/1 FB MUX from HPHL/HPHR */
+	regmap_update_bits(regmap, WCD934X_CDC_RX_INP_MUX_ANC_CFG0,
+			   0x3f, 0x09);
+	/* Select AMIC4 (not AMIC5) and set ANC mic gains */
+	regmap_update_bits(regmap, WCD934X_ANA_AMIC4, 0x1f, 0x08);
+	regmap_update_bits(regmap, WCD934X_ANA_AMIC3, 0x1f, 0x08);
+
+	/* Ensure ANC mics, RX bias, and headphone PAs are powered via DAPM */
+	snd_soc_dapm_force_enable_pin(dapm, "AMIC3");
+	snd_soc_dapm_force_enable_pin(dapm, "AMIC4");
+	snd_soc_dapm_force_enable_pin(dapm, "ADC3");
+	snd_soc_dapm_force_enable_pin(dapm, "ADC4");
+	snd_soc_dapm_force_enable_pin(dapm, "RX_BIAS");
+	snd_soc_dapm_force_enable_pin(dapm, "ANC HPHL");
+	snd_soc_dapm_force_enable_pin(dapm, "ANC HPHR");
+	snd_soc_dapm_sync(dapm);
+
+	/* Program HTC U12+ USonic WCD9340 hardware ANC filters */
+	for (i = 0; i < ARRAY_SIZE(wcd934x_usonic_anc_regs); i++) {
+		const struct wcd934x_anc_reg_write *w = &wcd934x_usonic_anc_regs[i];
+
+		if (w->mask == 0xff)
+			regmap_write(regmap, w->reg, w->val);
+		else
+			regmap_update_bits(regmap, w->reg, w->mask, w->val);
+	}
+
+	/* Enable rate converters and FIFOs for ANC0 (HPHL) and ANC1 (HPHR) */
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_RC_COMMON_CTL, 0x05, 0x05);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_FIFO_COMMON_CTL, 0x66, 0x66);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_RC_COMMON_CTL, 0x05, 0x05);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_FIFO_COMMON_CTL, 0x66, 0x66);
+
+	/* Save target FF_A gains and start muted for pop-free ramp */
+	val = 0;
+	regmap_read(regmap, WCD934X_CDC_ANC0_FF_A_GAIN_CTL, &val);
+	wcd->anc0_ff_a_gain = val;
+	regmap_write(regmap, WCD934X_CDC_ANC0_FF_A_GAIN_CTL, 0x00);
+
+	val = 0;
+	regmap_read(regmap, WCD934X_CDC_ANC1_FF_A_GAIN_CTL, &val);
+	wcd->anc1_ff_a_gain = val;
+	regmap_write(regmap, WCD934X_CDC_ANC1_FF_A_GAIN_CTL, 0x00);
+
+	/* Release ANC Rx from reset */
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_CLK_RESET_CTL, 0x28, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_CLK_RESET_CTL, 0x28, 0x00);
+
+	schedule_delayed_work(&wcd->hph_anc_dwork, msecs_to_jiffies(300));
+	dev_info(wcd->dev, "USonic WCD9340 hardware ANC enabled (slot=%u, ff_a=0x%02x/0x%02x)\n",
+		 wcd->anc_slot, wcd->anc0_ff_a_gain, wcd->anc1_ff_a_gain);
+	mutex_unlock(&wcd->anc_lock);
+}
+
+static void wcd934x_anc_disable(struct wcd934x_codec *wcd)
+{
+	struct snd_soc_component *comp = wcd->component;
+	struct snd_soc_dapm_context *dapm;
+	struct regmap *regmap = wcd->regmap;
+
+	if (!comp)
+		return;
+
+	mutex_lock(&wcd->anc_lock);
+	if (!wcd->anc_func) {
+		mutex_unlock(&wcd->anc_lock);
+		return;
+	}
+	wcd->anc_func = false;
+	mutex_unlock(&wcd->anc_lock);
+
+	cancel_delayed_work_sync(&wcd->hph_anc_dwork);
+
+	mutex_lock(&wcd->anc_lock);
+	/* Cleanly mute and reset ANC0 & ANC1 */
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_RC_COMMON_CTL, 0x05, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_RC_COMMON_CTL, 0x05, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_MODE_1_CTL, 0x30, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_MODE_1_CTL, 0x30, 0x00);
+	msleep(50);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_MODE_1_CTL, 0x01, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_MODE_1_CTL, 0x01, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_CLK_RESET_CTL, 0x38, 0x38);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_CLK_RESET_CTL, 0x38, 0x38);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_CLK_RESET_CTL, 0x07, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_CLK_RESET_CTL, 0x07, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC0_CLK_RESET_CTL, 0x38, 0x00);
+	regmap_update_bits(regmap, WCD934X_CDC_ANC1_CLK_RESET_CTL, 0x38, 0x00);
+
+	dapm = snd_soc_component_to_dapm(comp);
+	snd_soc_dapm_disable_pin(dapm, "ANC HPHL");
+	snd_soc_dapm_disable_pin(dapm, "ANC HPHR");
+	snd_soc_dapm_disable_pin(dapm, "AMIC3");
+	snd_soc_dapm_disable_pin(dapm, "AMIC4");
+	snd_soc_dapm_disable_pin(dapm, "ADC3");
+	snd_soc_dapm_disable_pin(dapm, "ADC4");
+	snd_soc_dapm_disable_pin(dapm, "RX_BIAS");
+	snd_soc_dapm_sync(dapm);
+
+	dev_info(wcd->dev, "USonic WCD9340 hardware ANC disabled\n");
+	mutex_unlock(&wcd->anc_lock);
+}
+
+static int wcd934x_get_anc_slot(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	ucontrol->value.integer.value[0] = wcd->anc_slot;
+	return 0;
+}
+
+static int wcd934x_put_anc_slot(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	wcd->anc_slot = ucontrol->value.integer.value[0];
+	return 0;
+}
+
+static int wcd934x_get_anc_func(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+
+	ucontrol->value.enumerated.item[0] = wcd->anc_func ? 1 : 0;
+	return 0;
+}
+
+static int wcd934x_put_anc_func(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(comp);
+	bool enable = !!ucontrol->value.enumerated.item[0];
+
+	if (enable)
+		wcd934x_anc_enable(wcd);
+	else
+		wcd934x_anc_disable(wcd);
+
+	return 0;
+}
+
 static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 	/* Gain Controls */
 	SOC_SINGLE_TLV("EAR PA Volume", WCD934X_ANA_EAR, 4, 4, 1, ear_pa_gain),
@@ -4102,6 +4418,10 @@ static const struct snd_kcontrol_new wcd934x_snd_controls[] = {
 		       wcd934x_compander_get, wcd934x_compander_set),
 	SOC_SINGLE_EXT("COMP8 Switch", SND_SOC_NOPM, COMPANDER_8, 1, 0,
 		       wcd934x_compander_get, wcd934x_compander_set),
+	SOC_SINGLE_EXT("ANC Slot", SND_SOC_NOPM, 0, 100, 0,
+		       wcd934x_get_anc_slot, wcd934x_put_anc_slot),
+	SOC_ENUM_EXT("ANC Function", wcd934x_anc_func_enum,
+		     wcd934x_get_anc_func, wcd934x_put_anc_func),
 };
 
 static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
@@ -5429,6 +5749,16 @@ static const struct snd_soc_dapm_widget wcd934x_dapm_widgets[] = {
 			   NULL, 0),
 	SND_SOC_DAPM_PGA_E("LINEOUT2 PA", WCD934X_ANA_LO_1_2, 6, 0, NULL, 0,
 			   NULL, 0),
+	SND_SOC_DAPM_MUX("ADC MUX10", SND_SOC_NOPM, 10, 0, &tx_adc_mux10_mux),
+	SND_SOC_DAPM_MUX("ADC MUX12", SND_SOC_NOPM, 12, 0, &tx_adc_mux12_mux),
+	SND_SOC_DAPM_MUX("AMIC MUX10", SND_SOC_NOPM, 0, 0, &tx_amic_mux10_mux),
+	SND_SOC_DAPM_MUX("AMIC MUX12", SND_SOC_NOPM, 0, 0, &tx_amic_mux12_mux),
+	SND_SOC_DAPM_MUX("ANC0 FB MUX", SND_SOC_NOPM, 0, 0, &anc0_fb_mux),
+	SND_SOC_DAPM_MUX("ANC1 FB MUX", SND_SOC_NOPM, 0, 0, &anc1_fb_mux),
+	SND_SOC_DAPM_SWITCH("ANC OUT HPHL Enable", SND_SOC_NOPM, 0, 0,
+			    &anc_hphl_pa_switch),
+	SND_SOC_DAPM_SWITCH("ANC OUT HPHR Enable", SND_SOC_NOPM, 0, 0,
+			    &anc_hphr_pa_switch),
 	SND_SOC_DAPM_SUPPLY("RX_BIAS", WCD934X_ANA_RX_SUPPLIES, 0, 0, NULL,
 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY("SBOOST0", WCD934X_CDC_RX7_RX_PATH_CFG1,
@@ -5691,6 +6021,24 @@ static const struct snd_soc_dapm_route wcd934x_audio_map[] = {
 	{"HPHR PA", NULL, "RX INT2 DAC"},
 	{"HPHR", NULL, "HPHR PA"},
 
+	/* WCD9340 Hardware ANC paths (HTC USonic Type-C ANC headset) */
+	{"AMIC MUX10", "ADC3", "ADC3"},
+	{"AMIC MUX10", "ADC4", "ADC4"},
+	{"ADC MUX10", "AMIC", "AMIC MUX10"},
+	{"AMIC MUX12", "ADC3", "ADC3"},
+	{"AMIC MUX12", "ADC4", "ADC4"},
+	{"ADC MUX12", "AMIC", "AMIC MUX12"},
+	{"ANC0 FB MUX", "ANC_IN_HPHL", "RX INT1 DAC"},
+	{"ANC1 FB MUX", "ANC_IN_HPHR", "RX INT2 DAC"},
+	{"ANC OUT HPHL Enable", "Switch", "ADC MUX10"},
+	{"ANC OUT HPHL Enable", "Switch", "ANC0 FB MUX"},
+	{"ANC OUT HPHR Enable", "Switch", "ADC MUX12"},
+	{"ANC OUT HPHR Enable", "Switch", "ANC1 FB MUX"},
+	{"HPHL PA", NULL, "ANC OUT HPHL Enable"},
+	{"HPHR PA", NULL, "ANC OUT HPHR Enable"},
+	{"ANC HPHL", NULL, "HPHL PA"},
+	{"ANC HPHR", NULL, "HPHR PA"},
+
 	/* RX3 HIFi LineOut1 */
 	WCD934X_INTERPOLATOR_PATH(3),
 	WCD934X_INTERPOLATOR_MIX2(3),
@@ -5850,8 +6198,10 @@ static int wcd934x_typec_mux_set(struct typec_mux_dev *mux,
 
 		if (wcd->typec_mode == TYPEC_MODE_AUDIO)
 			return wcd_mbhc_typec_report_plug(wcd->mbhc);
-		else if (previous_mode == TYPEC_MODE_AUDIO)
+		else if (previous_mode == TYPEC_MODE_AUDIO) {
+			wcd934x_anc_disable(wcd);
 			return wcd_mbhc_typec_report_unplug(wcd->mbhc);
+		}
 	}
 
 	return 0;
@@ -5883,7 +6233,7 @@ static bool wcd934x_swap_gnd_mic(struct snd_soc_component *component)
 }
 
 #define WCD934X_USB_POSITION_SETTLE_US	50000
-#define WCD934X_USB_POSITION_RETRIES	30
+#define WCD934X_USB_POSITION_RETRIES	4
 
 /*
  * As HTC's htc_headset_irq_handler(): with the mic biased (MICBIAS2 and the
@@ -6083,6 +6433,8 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd->sdev = to_slim_device(data->dev);
 	mutex_init(&wcd->sysclk_mutex);
 	mutex_init(&wcd->micb_lock);
+	mutex_init(&wcd->anc_lock);
+	INIT_DELAYED_WORK(&wcd->hph_anc_dwork, wcd934x_hph_anc_update_callback);
 	wcd->common.dev = dev->parent;
 	wcd->common.max_bias = 4;
 
