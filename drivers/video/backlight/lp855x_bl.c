@@ -24,6 +24,13 @@
 #define LP855X_EEPROM_END		0xA7
 #define LP8556_EPROM_START		0x98
 #define LP8556_EPROM_END		0xAF
+#define LP8556_FULLBRIGHT_LSB_REG	0x10
+#define LP8556_FULLBRIGHT_MSB_REG	0x11
+#define LP8556_CFG1_REG			0xA1
+#define LP8556_MAX_CURRENT_MASK		GENMASK(6, 4)
+#define LP8556_MAX_CURRENT_20MA		0x30
+#define LP8556_MAX_BRIGHTNESS_12BIT	4095
+#define LP8556_BRT_TABLE_MAX		16
 
 /* LP8555/7 Registers */
 #define LP8557_BL_CMD			0x00
@@ -74,6 +81,10 @@ struct lp855x {
 	bool needs_pwm_init;
 	struct regulator *supply;	/* regulator for VDD input */
 	struct regulator *enable;	/* regulator for EN/VDDIO input */
+	bool enabled;
+	u16 brt_in[LP8556_BRT_TABLE_MAX];
+	u16 brt_out[LP8556_BRT_TABLE_MAX];
+	int brt_table_len;
 };
 
 static int lp855x_write_byte(struct lp855x *lp, u8 reg, u8 data)
@@ -168,7 +179,67 @@ static struct lp855x_device_config lp8557_dev_cfg = {
  *    e) post_init_device(optional)
  *
  */
-static int lp855x_configure(struct lp855x *lp)
+static int lp8556_map_brightness(struct lp855x *lp, int val)
+{
+	int i, n = lp->brt_table_len;
+
+	if (val <= 0)
+		return 0;
+	if (val < lp->brt_in[0])
+		return lp->brt_out[0];
+	if (val >= lp->brt_in[n - 1])
+		return lp->brt_out[n - 1];
+
+	for (i = 0; i < n - 1; i++) {
+		if (val >= lp->brt_in[i] && val <= lp->brt_in[i + 1]) {
+			int x0 = lp->brt_in[i];
+			int y0 = lp->brt_out[i];
+			int x1 = lp->brt_in[i + 1];
+			int y1 = lp->brt_out[i + 1];
+
+			if (x0 == x1)
+				return y0;
+			return y0 + (y1 - y0) * (val - x0) / (x1 - x0);
+		}
+	}
+
+	return lp->brt_out[n - 1];
+}
+
+static int lp8556_write_12bit_brightness(struct lp855x *lp, int brightness)
+{
+	int bl_lvl = lp8556_map_brightness(lp, brightness);
+	int ret;
+
+	if (bl_lvl > LP8556_MAX_BRIGHTNESS_12BIT)
+		bl_lvl = LP8556_MAX_BRIGHTNESS_12BIT;
+
+	if (bl_lvl > 0) {
+		ret = lp855x_write_byte(lp, lp->cfg->reg_brightness, 0xFF);
+		if (ret)
+			return ret;
+
+		ret = lp855x_update_bit(lp, LP8556_CFG1_REG,
+					LP8556_MAX_CURRENT_MASK,
+					LP8556_MAX_CURRENT_20MA);
+		if (ret)
+			return ret;
+	}
+
+	ret = lp855x_write_byte(lp, LP8556_FULLBRIGHT_LSB_REG, bl_lvl & 0xFF);
+	if (ret)
+		return ret;
+
+	ret = lp855x_write_byte(lp, LP8556_FULLBRIGHT_MSB_REG,
+				(bl_lvl >> 8) & 0x0F);
+	if (ret)
+		return ret;
+
+	return lp855x_update_bit(lp, lp->cfg->reg_devicectrl,
+				 BIT(0), bl_lvl ? BIT(0) : 0);
+}
+
+static int lp855x_configure(struct lp855x *lp, u8 init_brt)
 {
 	u8 val, addr;
 	int i, ret;
@@ -182,12 +253,15 @@ static int lp855x_configure(struct lp855x *lp)
 		}
 	}
 
-	val = pd->initial_brightness;
+	val = (lp->chip_id == LP8556 && lp->brt_table_len > 0) ?
+	      0xFF : init_brt;
 	ret = lp855x_write_byte(lp, lp->cfg->reg_brightness, val);
 	if (ret)
 		goto err;
 
 	val = pd->device_control;
+	if (lp->chip_id == LP8556 && lp->brt_table_len > 0)
+		val &= ~BIT(0);
 	ret = lp855x_write_byte(lp, lp->cfg->reg_devicectrl, val);
 	if (ret)
 		goto err;
@@ -203,6 +277,12 @@ static int lp855x_configure(struct lp855x *lp)
 			if (ret)
 				goto err;
 		}
+	}
+
+	if (lp->chip_id == LP8556 && lp->brt_table_len > 0) {
+		ret = lp8556_write_12bit_brightness(lp, init_brt);
+		if (ret)
+			goto err;
 	}
 
 	if (lp->cfg->post_init_device) {
@@ -243,6 +323,7 @@ static int lp855x_bl_update_status(struct backlight_device *bl)
 {
 	struct lp855x *lp = bl_get_data(bl);
 	int brightness = bl->props.brightness;
+	int ret;
 
 	if (bl->props.state & (BL_CORE_SUSPENDED | BL_CORE_FBBLANK))
 		brightness = 0;
@@ -250,9 +331,53 @@ static int lp855x_bl_update_status(struct backlight_device *bl)
 	if (lp->mode == PWM_BASED)
 		return lp855x_pwm_ctrl(lp, brightness,
 				      bl->props.max_brightness);
-	else if (lp->mode == REGISTER_BASED)
-		return lp855x_write_byte(lp, lp->cfg->reg_brightness,
+	else if (lp->mode == REGISTER_BASED) {
+		if (!brightness) {
+			if (!lp->enabled)
+				return 0;
+
+			if (lp->chip_id == LP8556 && lp->brt_table_len > 0)
+				ret = lp8556_write_12bit_brightness(lp, 0);
+			else {
+				ret = lp855x_write_byte(lp,
+							lp->cfg->reg_brightness,
+							0);
+				if (!ret && lp->chip_id == LP8556)
+					lp855x_update_bit(lp,
+							  lp->cfg->reg_devicectrl,
+							  BIT(0), 0);
+			}
+			if (lp->enable) {
+				regulator_disable(lp->enable);
+				lp->enabled = false;
+			}
+			return ret;
+		}
+
+		if (!lp->enabled && lp->enable) {
+			ret = regulator_enable(lp->enable);
+			if (ret < 0)
+				return ret;
+			usleep_range(5000, 10000);
+			ret = lp855x_configure(lp, (u8)brightness);
+			if (ret) {
+				regulator_disable(lp->enable);
+				return ret;
+			}
+			lp->enabled = true;
+			return 0;
+		}
+
+		if (lp->chip_id == LP8556 && lp->brt_table_len > 0)
+			return lp8556_write_12bit_brightness(lp, brightness);
+
+		ret = lp855x_write_byte(lp, lp->cfg->reg_brightness,
 					(u8)brightness);
+		if (!ret && lp->chip_id == LP8556)
+			lp855x_update_bit(lp, lp->cfg->reg_devicectrl,
+					  BIT(0), BIT(0));
+		return ret;
+	}
 	return -EINVAL;
 }
 
@@ -362,6 +487,25 @@ static int lp855x_parse_dt(struct lp855x *lp)
 
 		pdata->size_program = rom_length;
 		pdata->rom_data = &rom[0];
+	}
+
+	/* Optional HTC 12-bit brightness curve table: pairs of <in_0_255 out_0_4095> */
+	{
+		int cnt = of_property_count_u32_elems(node, "htc,brt-bl-table");
+
+		if (cnt >= 4 && !(cnt & 1) && (cnt / 2) <= LP8556_BRT_TABLE_MAX) {
+			u32 tmp[LP8556_BRT_TABLE_MAX * 2];
+			int i;
+
+			if (!of_property_read_u32_array(node, "htc,brt-bl-table",
+							tmp, cnt)) {
+				lp->brt_table_len = cnt / 2;
+				for (i = 0; i < lp->brt_table_len; i++) {
+					lp->brt_in[i] = tmp[i * 2];
+					lp->brt_out[i] = tmp[i * 2 + 1];
+				}
+			}
+		}
 	}
 
 	return 0;
@@ -511,12 +655,13 @@ static int lp855x_probe(struct i2c_client *cl)
 		 * LP8555 datasheet says t_RESPONSE (time between VDDIO and
 		 * I2C) is 1ms.
 		 */
-		usleep_range(1000, 2000);
+		usleep_range(5000, 10000);
 	}
+	lp->enabled = true;
 
 	i2c_set_clientdata(cl, lp);
 
-	ret = lp855x_configure(lp);
+	ret = lp855x_configure(lp, lp->pdata->initial_brightness);
 	if (ret) {
 		dev_err(dev, "device config err: %d", ret);
 		goto disable_vddio;
@@ -554,8 +699,10 @@ static void lp855x_remove(struct i2c_client *cl)
 
 	lp->bl->props.brightness = 0;
 	backlight_update_status(lp->bl);
-	if (lp->enable)
+	if (lp->enable && lp->enabled) {
 		regulator_disable(lp->enable);
+		lp->enabled = false;
+	}
 	if (lp->supply)
 		regulator_disable(lp->supply);
 	sysfs_remove_group(&lp->dev->kobj, &lp855x_attr_group);

@@ -44,6 +44,9 @@ struct gpio_button_data {
 	struct hrtimer debounce_timer;
 	unsigned int software_debounce;	/* in msecs, for GPIO-driven buttons */
 
+	struct hrtimer vol_stuck_timer;
+	bool vol_stuck_released;
+
 	unsigned int irq;
 	unsigned int wakeirq;
 	unsigned int wakeup_trigger_type;
@@ -131,6 +134,7 @@ static void gpio_keys_quiesce_key(void *data)
 {
 	struct gpio_button_data *bdata = data;
 
+	hrtimer_cancel(&bdata->vol_stuck_timer);
 	if (!bdata->gpiod)
 		hrtimer_cancel(&bdata->release_timer);
 	else if (bdata->debounce_use_hrtimer)
@@ -357,11 +361,32 @@ static struct attribute *gpio_keys_attrs[] = {
 };
 ATTRIBUTE_GROUPS(gpio_keys);
 
+static enum hrtimer_restart gpio_keys_vol_stuck_timer(struct hrtimer *t)
+{
+	struct gpio_button_data *bdata =
+		container_of(t, struct gpio_button_data, vol_stuck_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&bdata->lock, flags);
+	if (!bdata->vol_stuck_released) {
+		bdata->vol_stuck_released = true;
+		input_event(bdata->input, EV_KEY, *bdata->code, 0);
+		input_sync(bdata->input);
+		dev_warn_ratelimited(bdata->input->dev.parent,
+				     "Auto-released stuck volume key %u after 350ms\n",
+				     *bdata->code);
+	}
+	spin_unlock_irqrestore(&bdata->lock, flags);
+
+	return HRTIMER_NORESTART;
+}
+
 static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 {
 	const struct gpio_keys_button *button = bdata->button;
 	struct input_dev *input = bdata->input;
 	unsigned int type = button->type ?: EV_KEY;
+	unsigned long flags;
 	int state;
 
 	state = bdata->debounce_use_hrtimer ?
@@ -376,6 +401,25 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 	if (type == EV_ABS) {
 		if (state)
 			input_event(input, type, button->code, button->value);
+	} else if (type == EV_KEY &&
+		   (*bdata->code == KEY_VOLUMEUP || *bdata->code == KEY_VOLUMEDOWN)) {
+		spin_lock_irqsave(&bdata->lock, flags);
+		if (state) {
+			if (!bdata->vol_stuck_released) {
+				input_event(input, type, *bdata->code, 1);
+				hrtimer_start(&bdata->vol_stuck_timer,
+					      ms_to_ktime(350),
+					      HRTIMER_MODE_REL);
+			}
+		} else {
+			hrtimer_try_to_cancel(&bdata->vol_stuck_timer);
+			if (bdata->vol_stuck_released) {
+				bdata->vol_stuck_released = false;
+			} else {
+				input_event(input, type, *bdata->code, 0);
+			}
+		}
+		spin_unlock_irqrestore(&bdata->lock, flags);
 	} else {
 		input_event(input, type, *bdata->code, state);
 	}
@@ -595,6 +639,8 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 
 		hrtimer_setup(&bdata->debounce_timer, gpio_keys_debounce_timer,
 			      CLOCK_REALTIME, HRTIMER_MODE_REL);
+		hrtimer_setup(&bdata->vol_stuck_timer, gpio_keys_vol_stuck_timer,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 		isr = gpio_keys_gpio_isr;
 		irqflags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING;

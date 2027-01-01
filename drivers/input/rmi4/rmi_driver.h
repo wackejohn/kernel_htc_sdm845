@@ -139,4 +139,21 @@ extern struct rmi_function_handler rmi_f34_handler;
 extern struct rmi_function_handler rmi_f3a_handler;
 extern struct rmi_function_handler rmi_f54_handler;
 extern struct rmi_function_handler rmi_f55_handler;
+
+#define RMI_SCAN_CONTINUE	0
+#define RMI_SCAN_DONE		1
+
+#ifdef CONFIG_RMI4_F12
+int rmi_f12_set_wakeup_gesture(struct rmi_device *rmi_dev, bool enable);
+#else
+static inline int rmi_f12_set_wakeup_gesture(struct rmi_device *rmi_dev,
+					     bool enable)
+{
+	return 0;
+}
+#endif
+
+void rmi_i2c_htc_prepare_off(void);
+void rmi_i2c_htc_early_on(void);
+void rmi_i2c_htc_late_on(void);
 #endif

@@ -8,6 +8,7 @@
 #include <linux/rmi.h>
 #include <linux/of.h>
 #include <linux/delay.h>
+#include <linux/nanohub_htc.h>
 #include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
 #include "rmi_driver.h"
@@ -44,8 +45,14 @@ struct rmi_i2c_xport {
 	struct regulator_bulk_data supplies[2];
 	u32 startup_delay;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *switch_gpio;
 	u32 reset_delay_ms;
+	u16 f51_ctrl_base;
+	bool switched_to_mcu;
 };
+
+static DEFINE_MUTEX(rmi_htc_switch_lock);
+static struct rmi_i2c_xport *g_rmi_i2c_xport;
 
 #define RMI_PAGE_SELECT_REGISTER 0xff
 #define RMI_I2C_PAGE(addr) (((addr) >> 8) & 0xff)
@@ -200,8 +207,139 @@ static void rmi_i2c_unregister_transport(void *data)
 {
 	struct rmi_i2c_xport *rmi_i2c = data;
 
+	mutex_lock(&rmi_htc_switch_lock);
+	if (g_rmi_i2c_xport == rmi_i2c)
+		g_rmi_i2c_xport = NULL;
+	mutex_unlock(&rmi_htc_switch_lock);
+
 	rmi_unregister_transport_device(&rmi_i2c->xport);
 }
+
+static int rmi_i2c_find_f51_cb(struct rmi_device *rmi_dev, void *ctx,
+			       const struct pdt_entry *pdt)
+{
+	u16 *f51_ctrl = ctx;
+
+	if (pdt->function_number == 0x51) {
+		*f51_ctrl = pdt->page_start + pdt->control_base_addr;
+		return RMI_SCAN_DONE;
+	}
+	return RMI_SCAN_CONTINUE;
+}
+
+/*
+ * HTC U12+ Motion Launch: hand TD4353 touch I2C bus over to STM32L4 Nanohub
+ * MCU on display off, and reclaim it on display on (matching stock
+ * synaptics_dsx_core.c + dsi_status_detect sequence).
+ */
+void rmi_i2c_htc_prepare_off(void)
+{
+	struct rmi_i2c_xport *rmi_i2c;
+	struct rmi_device *rmi_dev;
+	u8 pmic_off = 0;
+
+	mutex_lock(&rmi_htc_switch_lock);
+	rmi_i2c = g_rmi_i2c_xport;
+	if (!rmi_i2c || !rmi_i2c->switch_gpio || rmi_i2c->switched_to_mcu) {
+		mutex_unlock(&rmi_htc_switch_lock);
+		return;
+	}
+
+	rmi_dev = rmi_i2c->xport.rmi_dev;
+	if (rmi_dev) {
+		if (rmi_i2c->f51_ctrl_base) {
+			rmi_write_block(rmi_dev, rmi_i2c->f51_ctrl_base + 0x0b,
+					&pmic_off, sizeof(pmic_off));
+			msleep(250);
+		}
+		rmi_disable_irq(rmi_dev, false);
+		rmi_f12_set_wakeup_gesture(rmi_dev, true);
+		msleep(50);
+		rmi_driver_suspend(rmi_dev, false);
+		msleep(5);
+	}
+
+	if (rmi_i2c->reset_gpio)
+		gpiod_direction_input(rmi_i2c->reset_gpio);
+
+	gpiod_set_value_cansleep(rmi_i2c->switch_gpio, 1);
+	rmi_i2c->switched_to_mcu = true;
+	dev_info(&rmi_i2c->client->dev, "[SensorHub] Switch touch i2c to MCU\n");
+
+#ifdef CONFIG_NANOHUB_AOD
+	nanohub_tp_mode(LCD_MODE_U0);
+#endif
+	nanohub_tp_status(NANOHUB_TP_SWITCH_MCU_NORMAL);
+
+	mutex_unlock(&rmi_htc_switch_lock);
+}
+EXPORT_SYMBOL_GPL(rmi_i2c_htc_prepare_off);
+
+void rmi_i2c_htc_early_on(void)
+{
+	struct rmi_i2c_xport *rmi_i2c;
+
+	mutex_lock(&rmi_htc_switch_lock);
+	rmi_i2c = g_rmi_i2c_xport;
+	if (!rmi_i2c || !rmi_i2c->switch_gpio) {
+		mutex_unlock(&rmi_htc_switch_lock);
+		return;
+	}
+
+	if (rmi_i2c->switched_to_mcu) {
+		nanohub_tp_status(NANOHUB_TP_SWITCH_AP);
+#ifdef CONFIG_NANOHUB_AOD
+		nanohub_tp_mode(LCD_MODE_U0);
+#endif
+		gpiod_set_value_cansleep(rmi_i2c->switch_gpio, 0);
+		rmi_i2c->switched_to_mcu = false;
+		dev_info(&rmi_i2c->client->dev, "[SensorHub] Switch touch i2c to CPU\n");
+	}
+
+	if (rmi_i2c->reset_gpio) {
+		gpiod_direction_output(rmi_i2c->reset_gpio, 1);
+		msleep(2);
+		gpiod_set_value_cansleep(rmi_i2c->reset_gpio, 0);
+		msleep(2);
+	}
+
+	mutex_unlock(&rmi_htc_switch_lock);
+}
+EXPORT_SYMBOL_GPL(rmi_i2c_htc_early_on);
+
+void rmi_i2c_htc_late_on(void)
+{
+	struct rmi_i2c_xport *rmi_i2c;
+	struct rmi_device *rmi_dev;
+	int i, ret;
+
+	mutex_lock(&rmi_htc_switch_lock);
+	rmi_i2c = g_rmi_i2c_xport;
+	if (!rmi_i2c || !rmi_i2c->switch_gpio || rmi_i2c->switched_to_mcu) {
+		mutex_unlock(&rmi_htc_switch_lock);
+		return;
+	}
+
+	rmi_dev = rmi_i2c->xport.rmi_dev;
+	if (rmi_dev) {
+		mutex_lock(&rmi_i2c->page_mutex);
+		rmi_i2c->page = -1;
+		for (i = 0; i < 10; i++) {
+			ret = rmi_set_page(rmi_i2c, 0);
+			if (!ret)
+				break;
+			msleep(10);
+		}
+		mutex_unlock(&rmi_i2c->page_mutex);
+
+		if (rmi_dev->driver && rmi_dev->driver->reset_handler)
+			rmi_dev->driver->reset_handler(rmi_dev);
+		rmi_driver_resume(rmi_dev, false);
+	}
+
+	mutex_unlock(&rmi_htc_switch_lock);
+}
+EXPORT_SYMBOL_GPL(rmi_i2c_htc_late_on);
 
 static int rmi_i2c_probe(struct i2c_client *client)
 {
@@ -265,6 +403,11 @@ static int rmi_i2c_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(rmi_i2c->reset_gpio),
 				     "Failed to get reset GPIO\n");
 
+	rmi_i2c->switch_gpio = devm_gpiod_get_optional(&client->dev, "switch", GPIOD_OUT_LOW);
+	if (IS_ERR(rmi_i2c->switch_gpio))
+		return dev_err_probe(&client->dev, PTR_ERR(rmi_i2c->switch_gpio),
+				     "Failed to get switch GPIO\n");
+
 	if (rmi_i2c->reset_gpio) {
 		dev_info(&client->dev, "performing hardware reset pulse...\n");
 		/* Assert reset (logical 1 drives active-low reset low) */
@@ -308,6 +451,16 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	if (rmi_i2c->switch_gpio && rmi_i2c->xport.rmi_dev) {
+		rmi_scan_pdt(rmi_i2c->xport.rmi_dev, &rmi_i2c->f51_ctrl_base,
+			     rmi_i2c_find_f51_cb);
+		dev_info(&client->dev, "HTC touch I2C switch ready (f51_ctrl=0x%04x)\n",
+			 rmi_i2c->f51_ctrl_base);
+		mutex_lock(&rmi_htc_switch_lock);
+		g_rmi_i2c_xport = rmi_i2c;
+		mutex_unlock(&rmi_htc_switch_lock);
+	}
+
 	return 0;
 }
 
@@ -316,6 +469,9 @@ static int rmi_i2c_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
+
+	if (rmi_i2c->switched_to_mcu)
+		return 0;
 
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
 	if (ret)
@@ -332,6 +488,9 @@ static int rmi_i2c_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
+
+	if (rmi_i2c->switched_to_mcu)
+		return 0;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
 				    rmi_i2c->supplies);

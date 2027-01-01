@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/nanohub_htc.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
@@ -18,6 +19,22 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+
+#ifdef CONFIG_GOODIX_FP_TEE
+extern void goodix_display_status(bool on);
+#else
+static inline void goodix_display_status(bool on) {}
+#endif
+
+#ifdef CONFIG_RMI4_I2C
+extern void rmi_i2c_htc_prepare_off(void);
+extern void rmi_i2c_htc_early_on(void);
+extern void rmi_i2c_htc_late_on(void);
+#else
+static inline void rmi_i2c_htc_prepare_off(void) {}
+static inline void rmi_i2c_htc_early_on(void) {}
+static inline void rmi_i2c_htc_late_on(void) {}
+#endif
 
 struct jdi_td4353_dual {
 	struct drm_panel panel;
@@ -133,6 +150,8 @@ static int jdi_td4353_dual_prepare(struct drm_panel *panel)
 	struct jdi_td4353_dual *ctx = to_jdi_td4353_dual(panel);
 	int ret;
 
+	rmi_i2c_htc_early_on();
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret < 0)
 		return ret;
@@ -152,6 +171,10 @@ static int jdi_td4353_dual_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	rmi_i2c_htc_late_on();
+	nanohub_display_status(true);
+	goodix_display_status(true);
+
 	return 0;
 }
 
@@ -159,7 +182,12 @@ static int jdi_td4353_dual_unprepare(struct drm_panel *panel)
 {
 	struct jdi_td4353_dual *ctx = to_jdi_td4353_dual(panel);
 
+	goodix_display_status(false);
+	nanohub_display_status(false);
+
 	jdi_td4353_dual_off(ctx);
+
+	rmi_i2c_htc_prepare_off();
 
 	/*
 	 * The touch controller lives in the same TDDI chip, and holding the

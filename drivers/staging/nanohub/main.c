@@ -51,6 +51,7 @@
 #include <linux/hall_sensor.h>
 #endif
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
+#include <linux/power_supply.h>
 #include <linux/thermal.h>
 /* No HTC boot mode flags on mainline: always a normal boot. */
 static const char *htc_get_bootmode(void)
@@ -447,6 +448,8 @@ static int nanohub_get_temperature(void)
 	}
 
 	tzd = thermal_zone_get_zone_by_name("quiet-therm-adc");
+	if (IS_ERR(tzd) || tzd == NULL)
+		tzd = thermal_zone_get_zone_by_name("qcom-battery");
 	if(IS_ERR(tzd) || tzd == NULL) {
 		pr_info("nanohub_get_temp: get_zone failed.\n");
 		return -1;
@@ -477,6 +480,59 @@ static void nanohub_temperature_wq(struct work_struct *work)
 		queue_delayed_work(data->wq, &data->work_temperature, msecs_to_jiffies(30000));
 	}
 	return;
+}
+
+static void nanohub_display_wq(struct work_struct *work)
+{
+	struct nanohub_data *data =
+			container_of(to_delayed_work(work), struct nanohub_data, work_display);
+	bool on = READ_ONCE(data->pending_display_on);
+
+	data->edge_ultra_cfg.power_key_status = 0;
+	if (on) {
+		data->edge_ultra_cfg.display_status = true;
+		cancel_delayed_work(&data->work_temperature);
+		queue_delayed_work(data->wq, &data->work_temperature, 0);
+	} else {
+		cancel_delayed_work(&data->work_temperature);
+		nanohub_get_temperature();
+		data->edge_ultra_cfg.display_status = false;
+		nanohub_comms_write_cfg_data(data, SENS_TYPE_HTC_EDGE_ULTRA,
+				(uint8_t *)&data->edge_ultra_cfg, sizeof(struct edge_ultra_cfg_data));
+	}
+	pr_info("nanohub: display_status = %d\n", on ? 1 : 0);
+}
+
+void nanohub_display_status(bool on)
+{
+	struct nanohub_data *data = s_data;
+
+	if (!data || !data->wq)
+		return;
+
+	WRITE_ONCE(data->pending_display_on, on);
+	mod_delayed_work(data->wq, &data->work_display, 0);
+}
+EXPORT_SYMBOL_GPL(nanohub_display_status);
+
+static int nanohub_psy_notifier_cb(struct notifier_block *nb,
+				   unsigned long event, void *ptr)
+{
+	struct power_supply *psy = ptr;
+	union power_supply_propval val;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc)
+		return NOTIFY_OK;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_USB)
+		return NOTIFY_OK;
+
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val)) {
+		/* Test: keep usb_status = 255 matching Stock 4.9 FA8681F01021 */
+		(void)val;
+	}
+
+	return NOTIFY_OK;
 }
 
 int nanohub_edge_vol_wakeup(uint8_t bitmask)
@@ -1376,6 +1432,28 @@ static ssize_t set_quick_launch_cam(struct device *dev,
 	return count;
 }
 
+static ssize_t set_dynamic_power_ctrl(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	nanohub_edge_dynamic_power_ctrl(val ? true : false);
+	pr_info("nanohub: dynamic_power_ctrl = %u\n", val ? 1 : 0);
+	return count;
+}
+
+static ssize_t show_dynamic_power_ctrl(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct nanohub_data *data = dev_get_drvdata(dev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", data->edge_ultra_cfg.dynamic_power_ctrl ? 1 : 0);
+}
+
 static ssize_t set_cancel_force_reset(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -1426,6 +1504,7 @@ static struct device_attribute htc_sensorhub_attributes[] = {
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
 	__ATTR(qlaunch_cam_setting, 0660, get_quick_launch_cam, set_quick_launch_cam),
 	__ATTR(cancel_force_reset, 0220, NULL, set_cancel_force_reset),
+	__ATTR(dynamic_power_ctrl, 0660, show_dynamic_power_ctrl, set_dynamic_power_ctrl),
 #endif
 };
 /* HTC_END */
@@ -1709,11 +1788,23 @@ int request_wakeup_ex(struct nanohub_data *data, long timeout_ms,
 		  );
 
 	if (timeout <= 0) {
-		mcu_wakeup_gpio_put_locked(data, priority_lock);
-
-		if (timeout == 0)
+		if (timeout == 0) {
+			pr_err("nanohub: wakeup timeout: irq1=%d wake_gpio=%d cnt=%d lock=%d acq=%d mode=%d owner=%s(%d) caller=%pS\n",
+				gpio_get_value(data->pdata->irq1_gpio),
+				gpio_get_value(data->pdata->wakeup_gpio),
+				atomic_read(&data->wakeup_cnt),
+				atomic_read(&data->wakeup_lock_cnt),
+				atomic_read(&data->wakeup_acquired),
+				atomic_read(&data->lock_mode),
+				data->acq_comm, data->acq_pid,
+				(void *)data->acq_caller);
 			timeout = -ETIME;
+		}
+		mcu_wakeup_gpio_put_locked(data, priority_lock);
 	} else {
+		data->acq_pid = current->pid;
+		strscpy(data->acq_comm, current->comm, sizeof(data->acq_comm));
+		data->acq_caller = _RET_IP_;
 		timeout = 0;
 	}
 	spin_unlock(&data->wakeup_wait.lock);
@@ -1728,6 +1819,9 @@ void release_wakeup_ex(struct nanohub_data *data, int key, int lock_mode)
 
 	spin_lock(&data->wakeup_wait.lock);
 	done = mcu_wakeup_gpio_put_locked(data, priority_lock);
+	data->acq_pid = 0;
+	data->acq_comm[0] = '\0';
+	data->acq_caller = 0;
 	mcu_wakeup_unlock(data, key);
 	spin_unlock(&data->wakeup_wait.lock);
 
@@ -3243,12 +3337,15 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 #endif
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
 	INIT_DELAYED_WORK(&data->work_temperature, nanohub_temperature_wq);
+	INIT_DELAYED_WORK(&data->work_display, nanohub_display_wq);
+	data->pending_display_on = true;
 #endif
 #ifdef CONFIG_NANOHUB_FLASH_GPIO_CONTROL
 	data->flash_gpio_control = 0;
 #endif
 #ifdef CONFIG_NANOHUB_EDGE
 	data->edge_cfg.header = 0x69326340;
+	data->edge_cfg.threshold = 400;
 	data->edge_cfg.usb_status = 255;
 	data->edge_cfg.edge_status = AFTER_EVT5;
 	data->edge_cfg.i2c_switch = I2C_TO_ACPU;
@@ -3282,10 +3379,7 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 		data->edge_ultra_cfg.offmode_charging	= true;
 	}
 
-	if (tamper_flag == 0) {
-		data->edge_ultra_cfg.debug		= true;
-	} else
-		data->edge_ultra_cfg.debug		= false;
+	data->edge_ultra_cfg.debug		= false;
 
 	data->edge_ultra_cfg.normal_mode	= false;
 	data->edge_ultra_cfg.cancel_force_reset	= false;
@@ -3329,6 +3423,9 @@ struct iio_dev *nanohub_probe(struct device *dev, struct iio_dev *iio_dev)
 
 	s_data = data;
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
+	/* Test: keep usb_status = 255 matching Stock 4.9 FA8681F01021 */
+	data->psy_nb.notifier_call = nanohub_psy_notifier_cb;
+	power_supply_reg_notifier(&data->psy_nb);
 	queue_delayed_work(data->wq, &data->work_temperature, 0);
 #endif
 /* HTC_END */
@@ -3387,6 +3484,11 @@ int nanohub_remove(struct iio_dev *iio_dev)
 
 /* HTC_START */
 	s_data = NULL;
+#ifdef CONFIG_NANOHUB_EDGE_ULTRA
+	power_supply_unreg_notifier(&data->psy_nb);
+	cancel_delayed_work_sync(&data->work_display);
+	cancel_delayed_work_sync(&data->work_temperature);
+#endif
 #ifdef CONFIG_AK8789_HALLSENSOR
 	hallsensor_unregister_notifier(&hallsensor_status_handler);
 #endif

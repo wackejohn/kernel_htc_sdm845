@@ -96,6 +96,9 @@ struct nanohub_data {
 	atomic_t wakeup_cnt;
 	atomic_t wakeup_lock_cnt;
 	atomic_t wakeup_acquired;
+	pid_t acq_pid;
+	char acq_comm[TASK_COMM_LEN];
+	unsigned long acq_caller;
 	wait_queue_head_t wakeup_wait;
 
 	uint32_t interrupts[8];
@@ -111,6 +114,9 @@ struct nanohub_data {
 	struct work_struct work_resume;
 #ifdef CONFIG_NANOHUB_EDGE_ULTRA
 	struct delayed_work work_temperature;
+	struct delayed_work work_display;
+	bool pending_display_on;
+	struct notifier_block psy_nb;
 #endif
 	struct mutex cfg_lock;
 	#define NANOHUB_CFG_NUM 4

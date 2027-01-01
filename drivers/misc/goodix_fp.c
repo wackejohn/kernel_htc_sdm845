@@ -40,6 +40,8 @@
 #define NETLINK_TEST		25
 #define MAX_MSGSIZE		32
 #define GF_NET_EVENT_IRQ	1
+#define GF_NET_EVENT_FB_BLACK	2
+#define GF_NET_EVENT_FB_UNBLACK	3
 
 typedef enum gf_nav_event {
 	GF_NAV_NONE = 0,
@@ -101,6 +103,9 @@ struct gf_dev {
 	struct gpio_desc *irq_gpiod;
 	struct gpio_desc *reset_gpiod;
 	struct gpio_desc *pwr_gpiod;
+	struct gpio_desc *pwr1v8_gpiod;
+	struct clk *se_clk;
+	bool se_clk_enabled;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *reset_low;
 	struct pinctrl_state *reset_high;
@@ -152,6 +157,14 @@ static void gf_sendnlmsg(char msg)
 		pr_debug("netlink_unicast failed: %d\n", ret);
 }
 
+void goodix_display_status(bool on)
+{
+	if (!g_gf.device_available)
+		return;
+	gf_sendnlmsg(on ? GF_NET_EVENT_FB_UNBLACK : GF_NET_EVENT_FB_BLACK);
+}
+EXPORT_SYMBOL_GPL(goodix_display_status);
+
 static void gf_nl_data_ready(struct sk_buff *skb)
 {
 	struct nlmsghdr *nlh;
@@ -190,6 +203,7 @@ static void gf_enable_irq(struct gf_dev *gf_dev)
 	if (!gf_dev->irq_requested || gf_dev->irq_enabled)
 		return;
 	enable_irq(gf_dev->irq);
+	enable_irq_wake(gf_dev->irq);
 	gf_dev->irq_enabled = true;
 }
 
@@ -198,6 +212,7 @@ static void gf_disable_irq(struct gf_dev *gf_dev)
 	if (!gf_dev->irq_requested || !gf_dev->irq_enabled)
 		return;
 	gf_dev->irq_enabled = false;
+	disable_irq_wake(gf_dev->irq);
 	disable_irq(gf_dev->irq);
 }
 
@@ -261,7 +276,6 @@ static void gf_irq_cleanup(struct gf_dev *gf_dev)
 	if (!gf_dev->irq_requested)
 		return;
 	gf_disable_irq(gf_dev);
-	disable_irq_wake(gf_dev->irq);
 	free_irq(gf_dev->irq, gf_dev);
 	gf_dev->irq_requested = false;
 }
@@ -437,17 +451,26 @@ static int gf_probe(struct platform_device *pdev)
 		gf_dev->pinctrl = NULL;
 	}
 
+	gf_dev->pwr1v8_gpiod = devm_gpiod_get_optional(dev, "pwr1v8", GPIOD_OUT_HIGH);
+	if (IS_ERR(gf_dev->pwr1v8_gpiod))
+		return dev_err_probe(dev, PTR_ERR(gf_dev->pwr1v8_gpiod),
+				     "failed to get pwr1v8 gpio\n");
+
 	gf_dev->pwr_gpiod = devm_gpiod_get_optional(dev, "pwr", GPIOD_OUT_HIGH);
 	if (IS_ERR(gf_dev->pwr_gpiod))
 		return dev_err_probe(dev, PTR_ERR(gf_dev->pwr_gpiod),
 				     "failed to get pwr gpio\n");
 
-	{
-		struct clk *se_clk = devm_clk_get_optional_enabled(dev, "se");
-
-		if (IS_ERR(se_clk))
-			return dev_err_probe(dev, PTR_ERR(se_clk),
+	gf_dev->se_clk = devm_clk_get_optional(dev, "se");
+	if (IS_ERR(gf_dev->se_clk))
+		return dev_err_probe(dev, PTR_ERR(gf_dev->se_clk),
+				     "failed to get se clock\n");
+	if (gf_dev->se_clk) {
+		status = clk_prepare_enable(gf_dev->se_clk);
+		if (status)
+			return dev_err_probe(dev, status,
 					     "failed to enable se clock\n");
+		gf_dev->se_clk_enabled = true;
 	}
 
 	gf_dev->reset_gpiod = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
@@ -511,10 +534,35 @@ static const struct of_device_id gf_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gf_of_match);
 
+static int gf_suspend(struct device *dev)
+{
+	struct gf_dev *gf_dev = &g_gf;
+
+	if (gf_dev->se_clk && gf_dev->se_clk_enabled) {
+		clk_disable_unprepare(gf_dev->se_clk);
+		gf_dev->se_clk_enabled = false;
+	}
+	return 0;
+}
+
+static int gf_resume(struct device *dev)
+{
+	struct gf_dev *gf_dev = &g_gf;
+
+	if (gf_dev->se_clk && !gf_dev->se_clk_enabled) {
+		if (!clk_prepare_enable(gf_dev->se_clk))
+			gf_dev->se_clk_enabled = true;
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gf_pm_ops, gf_suspend, gf_resume);
+
 static struct platform_driver gf_driver = {
 	.driver = {
 		.name = GF_DEV_NAME,
 		.of_match_table = gf_of_match,
+		.pm = pm_sleep_ptr(&gf_pm_ops),
 	},
 	.probe = gf_probe,
 	.remove = gf_remove,

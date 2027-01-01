@@ -214,6 +214,11 @@ static inline int nanohub_set_drop_buf_flag(char *buf, size_t count) {
 
 int nanohub_vbus_status(uint8_t status);
 void nanohub_edge_status (uint8_t status);
+#ifdef CONFIG_NANOHUB_EDGE_ULTRA
+void nanohub_display_status(bool on);
+#else
+static inline void nanohub_display_status(bool on) {}
+#endif
 
 #ifdef CONFIG_NANOHUB
 int nanohub_notifier(uint8_t event_id, void *val);

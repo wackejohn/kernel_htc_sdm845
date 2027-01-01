@@ -349,6 +349,41 @@ static int rmi_f12_write_control_regs(struct rmi_function *fn)
 	return 0;
 }
 
+int rmi_f12_set_wakeup_gesture(struct rmi_device *rmi_dev, bool enable)
+{
+	struct rmi_function *fn;
+	struct f12_data *f12;
+	const struct rmi_register_desc_item *item;
+	u16 control_offset;
+	u8 buf[3];
+	int error;
+
+	fn = rmi_find_function(rmi_dev, 0x12);
+	if (!fn)
+		return -ENODEV;
+
+	f12 = dev_get_drvdata(&fn->dev);
+	if (!f12)
+		return -ENODEV;
+
+	item = rmi_get_register_desc_item(&f12->control_reg_desc, 20);
+	if (!item || item->reg_size < 3)
+		return -ENODEV;
+
+	control_offset = rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 20);
+	error = rmi_read_block(rmi_dev, fn->fd.control_base_addr + control_offset,
+			       buf, sizeof(buf));
+	if (error)
+		return error;
+
+	/* F12_WAKEUP_GESTURE_MODE (0x02) vs F12_CONTINUOUS_MODE (0x00) */
+	buf[2] = enable ? 0x02 : 0x00;
+
+	return rmi_write_block(rmi_dev, fn->fd.control_base_addr + control_offset,
+			       buf, sizeof(buf));
+}
+EXPORT_SYMBOL_GPL(rmi_f12_set_wakeup_gesture);
+
 static int rmi_f12_config(struct rmi_function *fn)
 {
 	struct rmi_driver *drv = fn->rmi_dev->driver;
