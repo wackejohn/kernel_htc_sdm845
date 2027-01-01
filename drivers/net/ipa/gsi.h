@@ -208,6 +208,13 @@ void gsi_modem_channel_flow_control(struct gsi *gsi, u32 channel_id,
 				    bool enable);
 
 /**
+ * gsi_modem_channel_halt() - Halt a modem GSI channel
+ * @gsi:	GSI pointer returned by gsi_setup()
+ * @channel_id:	Modem channel to halt
+ */
+void gsi_modem_channel_halt(struct gsi *gsi, u32 channel_id);
+
+/**
  * gsi_channel_reset() - Reset an allocated GSI channel
  * @gsi:	GSI pointer
  * @channel_id:	Channel to be reset

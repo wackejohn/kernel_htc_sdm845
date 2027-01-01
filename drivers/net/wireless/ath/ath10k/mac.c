@@ -325,8 +325,14 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
 		return ret;
 
 	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
-	if (time_left == 0)
+	if (time_left == 0) {
+		if (ar->state == ATH10K_STATE_ON &&
+		    !test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags)) {
+			ath10k_warn(ar, "install key timed out, triggering recovery\n");
+			ath10k_core_start_recovery(ar);
+		}
 		return -ETIMEDOUT;
+	}
 
 	return 0;
 }
@@ -4666,8 +4672,10 @@ static int ath10k_start_scan(struct ath10k *ar,
 	ret = wait_for_completion_timeout(&ar->scan.started, 1 * HZ);
 	if (ret == 0) {
 		ret = ath10k_scan_stop(ar);
-		if (ret)
-			ath10k_warn(ar, "failed to stop scan: %d\n", ret);
+		if (ret) {
+			ath10k_warn(ar, "failed to stop scan: %d, triggering recovery\n", ret);
+			ath10k_core_start_recovery(ar);
+		}
 
 		return -ETIMEDOUT;
 	}
@@ -4907,6 +4915,14 @@ static struct ieee80211_sta_vht_cap ath10k_create_vht_cap(struct ath10k *ar)
 
 	vht_cap.vht_supported = 1;
 	vht_cap.cap = ar->vht_cap_info;
+
+	/* WCN3990 firmware advertises 160/80+80 MHz in vht_cap_info, but
+	 * starting a VDEV in 11ac-vht160 wedges the firmware TX engine
+	 * permanently until interface reset. Cap WCN3990 to VHT80.
+	 */
+	if (ar->hw_rev == ATH10K_HW_WCN3990)
+		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+				 IEEE80211_VHT_CAP_SHORT_GI_160);
 
 	if (ar->vht_cap_info & (IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
 				IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE)) {

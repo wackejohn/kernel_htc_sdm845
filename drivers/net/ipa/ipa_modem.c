@@ -552,6 +552,38 @@ out_power_put:
 	(void)pm_runtime_put_autosuspend(dev);
 }
 
+/* Post-shutdown cleanup for IPA < v4.0 (e.g. SDM845 v3.5.1):
+ * Re-assert HOLB drop on modem RX endpoints and halt modem RX GSI channels
+ * after the modem has powered down, matching downstream ipa3 SSR handling.
+ */
+static void ipa_modem_offline(struct ipa *ipa)
+{
+	struct device *dev = ipa->dev;
+	u32 endpoint_id;
+	int ret;
+
+	if (!ipa->setup_complete || ipa->version >= IPA_VERSION_4_0)
+		return;
+
+	ret = pm_runtime_get_sync(dev);
+	if (ret < 0) {
+		dev_err(dev, "error %d getting power to handle offline\n", ret);
+		goto out_power_put;
+	}
+
+	ipa_endpoint_modem_hol_block_clear_all(ipa);
+
+	for_each_set_bit(endpoint_id, ipa->defined, ipa->endpoint_count) {
+		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id];
+
+		if (endpoint->ee_id == GSI_EE_MODEM && !endpoint->toward_ipa)
+			gsi_modem_channel_halt(&ipa->gsi, endpoint->channel_id);
+	}
+
+out_power_put:
+	(void)pm_runtime_put_autosuspend(dev);
+}
+
 static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 			    void *data)
 {
@@ -579,6 +611,7 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		dev_info(dev, "received modem offline event\n");
+		ipa_modem_offline(ipa);
 		break;
 
 	default:

@@ -45,6 +45,11 @@ static int ath10k_wow_vif_cleanup(struct ath10k_vif *arvif)
 		}
 	}
 
+	ret = ath10k_wmi_wow_set_action_wake_up(ar, arvif->vdev_id);
+	if (ret && ret != -EOPNOTSUPP)
+		ath10k_warn(ar, "failed to clear wow action wakeups on vdev %i: %d\n",
+			    arvif->vdev_id, ret);
+
 	return 0;
 }
 

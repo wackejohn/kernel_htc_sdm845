@@ -451,7 +451,8 @@ int gsi_trans_page_add(struct gsi_trans *trans, struct page *page, u32 size,
 	if (!ret)
 		return -ENOMEM;
 
-	trans->used_count++;	/* Transaction now owns the (DMA mapped) page */
+	trans->sgl_count = 1;
+	trans->used_count = ret;	/* Transaction now owns the (DMA mapped) page */
 
 	return 0;
 }
@@ -460,26 +461,31 @@ int gsi_trans_page_add(struct gsi_trans *trans, struct page *page, u32 size,
 int gsi_trans_skb_add(struct gsi_trans *trans, struct sk_buff *skb)
 {
 	struct scatterlist *sg = &trans->sgl[0];
-	u32 used_count;
+	u32 orig_nents;
 	int ret;
 
-	if (WARN_ON(trans->rsvd_count != 1))
+	if (WARN_ON(!trans->rsvd_count))
 		return -EINVAL;
 	if (WARN_ON(trans->used_count))
 		return -EINVAL;
 
 	/* skb->len will not be 0 (checked early) */
 	ret = skb_to_sgvec(skb, sg, 0, skb->len);
-	if (ret < 0)
-		return ret;
-	used_count = ret;
+	if (ret <= 0)
+		return ret ? : -EINVAL;
+	orig_nents = ret;
 
-	ret = dma_map_sg(trans->gsi->dev, sg, used_count, trans->direction);
+	ret = dma_map_sg(trans->gsi->dev, sg, orig_nents, trans->direction);
 	if (!ret)
 		return -ENOMEM;
 
-	/* Transaction now owns the (DMA mapped) skb */
-	trans->used_count += used_count;
+	/* IOMMU dma_map_sg() may coalesce multiple SG entries into fewer
+	 * DMA segments, leaving trailing entries with dma_len == 0 and
+	 * dma_address == DMA_MAPPING_ERROR.  Only submit the mapped segments
+	 * as TREs, while remembering orig_nents for dma_unmap_sg().
+	 */
+	trans->sgl_count = orig_nents;
+	trans->used_count = ret;
 
 	return 0;
 }
@@ -619,7 +625,11 @@ void gsi_trans_commit_wait(struct gsi_trans *trans)
 
 	__gsi_trans_commit(trans, true);
 
-	wait_for_completion(&trans->completion);
+	if (!wait_for_completion_timeout(&trans->completion,
+					 msecs_to_jiffies(2000)))
+		dev_warn(trans->gsi->dev,
+			 "channel %u transaction commit timed out\n",
+			 trans->channel_id);
 
 out_trans_free:
 	gsi_trans_free(trans);
@@ -630,7 +640,7 @@ void gsi_trans_complete(struct gsi_trans *trans)
 {
 	/* If the entire SGL was mapped when added, unmap it now */
 	if (trans->direction != DMA_NONE)
-		dma_unmap_sg(trans->gsi->dev, trans->sgl, trans->used_count,
+		dma_unmap_sg(trans->gsi->dev, trans->sgl, trans->sgl_count,
 			     trans->direction);
 
 	ipa_gsi_trans_complete(trans);

@@ -33,6 +33,7 @@ struct gsi_trans_pool;
  * @cancelled:	If set by the core code, transaction was cancelled
  * @rsvd_count:	Number of TREs reserved for this transaction
  * @used_count:	Number of TREs *used* (could be less than rsvd_count)
+ * @sgl_count:	Original number of SGL entries mapped via dma_map_sg()
  * @len:	Number of bytes sent or received by the transaction
  * @data:	Preserved but not touched by the core transaction code
  * @cmd_opcode:	Array of command opcodes (command channel only)
@@ -54,7 +55,8 @@ struct gsi_trans {
 	bool cancelled;			/* true if transaction was cancelled */
 
 	u8 rsvd_count;			/* # TREs requested */
-	u8 used_count;			/* # entries used in sgl[] */
+	u8 used_count;			/* # TREs used (DMA-mapped entries) */
+	u8 sgl_count;			/* # original SGL entries for unmap */
 	u32 len;			/* total # bytes across sgl[] */
 
 	union {

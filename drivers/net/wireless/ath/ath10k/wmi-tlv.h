@@ -189,6 +189,10 @@ enum wmi_tlv_cmd_id {
 	WMI_TLV_EXTWOW_ENABLE_CMDID,
 	WMI_TLV_EXTWOW_SET_APP_TYPE1_PARAMS_CMDID,
 	WMI_TLV_EXTWOW_SET_APP_TYPE2_PARAMS_CMDID,
+	WMI_TLV_WOW_ENABLE_ICMPV6_NA_FLT_CMDID,
+	WMI_TLV_WOW_UDP_SVC_OFLD_CMDID,
+	WMI_TLV_WOW_HOSTWAKEUP_GPIO_PIN_PATTERN_CONFIG_CMDID,
+	WMI_TLV_WOW_SET_ACTION_WAKE_UP_CMDID,
 	WMI_TLV_RTT_MEASREQ_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_RTT),
 	WMI_TLV_RTT_TSF_CMDID,
 	WMI_TLV_SPECTRAL_SCAN_CONF_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_SPECTRAL),
@@ -2238,6 +2242,16 @@ struct wmi_tlv_wow_enable_cmd {
 
 struct wmi_tlv_wow_host_wakeup_ind {
 	__le32 reserved;
+} __packed;
+
+#define WMI_TLV_WOW_ACTION_WAKEUP_OP_SET	1
+#define WMI_TLV_WOW_ACTION_CAT_ELE_LIST		8
+#define WMI_TLV_WOW_ACTION_SUBCAT_COUNT		32
+
+struct wmi_tlv_wow_set_action_wake_up_cmd {
+	__le32 vdev_id;
+	__le32 operation;
+	__le32 action_category_map[WMI_TLV_WOW_ACTION_CAT_ELE_LIST];
 } __packed;
 
 struct wmi_tlv_wow_event_info {
