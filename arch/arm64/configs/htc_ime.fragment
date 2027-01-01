@@ -81,6 +81,7 @@ CONFIG_QCOM_SYSMON=y
 CONFIG_QCOM_Q6V5_COMMON=y
 CONFIG_QCOM_Q6V5_MSS=y
 CONFIG_QCOM_Q6V5_PAS=y
+CONFIG_QCOM_FASTRPC=y
 
 # Wi-Fi (WCN3990 via ath10k_snoc) & Bluetooth (WCN3990 via hci_uart/qca;
 # BT_QCOMSMD is for WCN36xx and does not apply here)

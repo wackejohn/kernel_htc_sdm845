@@ -9,6 +9,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -58,7 +59,7 @@
 		ranges;
 
 		stdout-path = "serial0:115200n8";
-		bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a84000 clk_ignore_unused pd_ignore_unused androidboot.hardware=qcom androidboot.boot_devices=soc@0/1d84000.ufshc,soc/1d84000.ufshc androidboot.force_normal_boot=1 androidboot.slot_suffix=_b androidboot.selinux=permissive androidboot.usbcontroller=a600000.usb firmware_class.path=/vendor/firmware loop.max_part=7 printk.devkmsg=on loglevel=5";
+		bootargs = "console=ttyMSM0,115200n8 earlycon=qcom_geni,0x00a84000 clk_ignore_unused androidboot.hardware=qcom androidboot.boot_devices=soc@0/1d84000.ufshc,soc/1d84000.ufshc androidboot.force_normal_boot=1 androidboot.slot_suffix=_b androidboot.selinux=enforcing androidboot.usbcontroller=a600000.usb firmware_class.path=/vendor/firmware loop.max_part=7 printk.devkmsg=on loglevel=3";
 	};
 
 	firmware {
@@ -107,6 +108,7 @@
 		ramoops: ramoops@85500000 {
 			compatible = "ramoops";
 			reg = <0 0x85500000 0 0x200000>;
+			no-map;
 			record-size = <0x10000>;
 			console-size = <0x100000>;
 			pmsg-size = <0x80000>;
@@ -327,18 +329,20 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&gpio_keys_default>;
 
-		/*
-		 * The power button is also wired to GPIO 40, but the PMIC PON
-		 * pwrkey already reports it. Listing it here as well made every
-		 * press send KEY_POWER twice, which turned the screen off and
-		 * straight back on (or on and straight back off).
-		 */
+		key-power {
+			label = "Power";
+			gpios = <&tlmm 40 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			wakeup-source;
+			debounce-interval = <0>;
+		};
+
 		key-vol-down {
 			label = "Volume Down";
 			gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEDOWN>;
 			wakeup-source;
-			debounce-interval = <0>;
+			debounce-interval = <20>;
 		};
 
 		key-vol-up {
@@ -346,7 +350,7 @@
 			gpios = <&tlmm 80 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEUP>;
 			wakeup-source;
-			debounce-interval = <0>;
+			debounce-interval = <20>;
 		};
 	};
 
@@ -451,7 +455,7 @@
 		};
 
 		vreg_s5a_2p04: smps5 {
-			regulator-min-microvolt = <1904000>;
+			regulator-min-microvolt = <2040000>;
 			regulator-max-microvolt = <2040000>;
 		};
 
@@ -469,6 +473,9 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-boot-on;
 		};
 
@@ -502,8 +509,7 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-boot-on;
 			/*
-			 * We can't properly bring the panel back if it gets turned off
-			 * so keep it's regulators always on for now.
+			 * Keep panel/UFS 1.8V rail always on for boot/resume stability.
 			 */
 			regulator-always-on;
 		};
@@ -581,6 +587,8 @@
 		vreg_lvs1_1p8: lvs1 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+			regulator-boot-on;
 		};
 	};
 
@@ -616,8 +624,10 @@
 
 &gcc {
 	protected-clocks = <GCC_QSPI_CORE_CLK>,
-	<GCC_QSPI_CORE_CLK_SRC>,
-	<GCC_QSPI_CNOC_PERIPH_AHB_CLK>;
+			   <GCC_QSPI_CORE_CLK_SRC>,
+			   <GCC_QSPI_CNOC_PERIPH_AHB_CLK>,
+			   <GCC_LPASS_Q6_AXI_CLK>,
+			   <GCC_LPASS_SWAY_CLK>;
 };
 
 &gpi_dma0 {
@@ -782,7 +792,7 @@
 	};
 
 	gpio_keys_default: gpio-keys-default-state {
-		pins = "gpio77", "gpio80";
+		pins = "gpio40", "gpio77", "gpio80";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
@@ -832,15 +842,15 @@
 	qup_spi12_nocs: qup-spi12-nocs-state {
 		pins = "gpio49", "gpio50", "gpio51";
 		function = "qup12";
-		drive-strength = <6>;
-		bias-disable;
+		drive-strength = <2>;
+		bias-pull-down;
 	};
 
 	sensorhub_cs_default: sensorhub-cs-default-state {
 		pins = "gpio52";
 		function = "gpio";
-		drive-strength = <6>;
-		bias-disable;
+		drive-strength = <2>;
+		bias-pull-down;
 		output-high;
 	};
 
@@ -1005,6 +1015,23 @@
 			};
 		};
 	};
+
+	nxp_pn544_nfc@28 {
+		compatible = "nxp,pn553-nfc";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <63 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&rpmhcc RPMH_LN_BB_CLK3>;
+		clock-names = "ref_clk";
+		vdd-supply = <&vreg_lvs1_1p8>;
+		nq-irq-gpios = <&tlmm 63 GPIO_ACTIVE_HIGH>;
+		nq-ven-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+		nq-firm-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+		nq-esepwr-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nxp_wakeup_default>;
+		status = "okay";
+	};
 };
 
 &qup_i2c10_default {
@@ -1075,7 +1102,8 @@
 
 		bl-name = "lcd-bl";
 		dev-ctrl = /bits/ 8 <0x87>;
-		init-brt = /bits/ 8 <0xff>;
+		init-brt = /bits/ 8 <0x60>;
+		htc,brt-bl-table = <10 20>, <40 28>, <142 683>, <255 2304>;
 
 		rom_16 {
 			rom-addr = /bits/ 8 <0x16>;
@@ -1125,6 +1153,7 @@
 
 		interrupts-extended = <&tlmm 125 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+		switch-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_default &ts_swi_pwr_default>;
@@ -1149,6 +1178,10 @@
 			syna,sensor-type = <1>;
 		};
 	};
+};
+
+&pm8998_pwrkey {
+	status = "disabled";
 };
 
 &pm8998_gpios {
@@ -1180,6 +1213,7 @@
 		function = "normal";
 		bias-disable;
 		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		output-low;
 	};
 
@@ -1189,12 +1223,18 @@
 		function = "normal";
 		bias-disable;
 		power-source = <0>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
 		output-low;
 	};
 };
 
+&qup_spi5_default {
+	drive-strength = <2>;
+	bias-disable;
+};
+
 &spi5 {
-	status = "disabled";
+	status = "okay";
 };
 
 &spi12 {
@@ -1242,7 +1282,7 @@
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&sensorhub_ctrl_default &sensorhub_handshaking_default
-			     &sensorhub_cs_default &clk_out_default>;
+			     &sensorhub_cs_default &snt_default &clk_out_default>;
 	};
 };
 
@@ -1323,7 +1363,7 @@
 		vddrf-supply = <&vreg_l17a_1p3>;
 		vddch0-supply = <&vreg_l25a_3p3>;
 		vddch1-supply = <&vreg_l23a_3p3>;
-		max-speed = <3200000>;
+		max-speed = <2000000>;
 	};
 };
 
@@ -1346,6 +1386,14 @@
 &wifi {
 	status = "okay";
 
+	/*
+	 * Match stock HTC U12+ DT: omit RPMH_RF_CLK2 so APSS does not hold a
+	 * sleep-set vote on rfclka2 (nor force it off with _A), leaving WCN3990
+	 * hardware CXO_EN pin control intact for CXSD/AOSD deep sleep.
+	 */
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+
 	vdd-0.8-cx-mx-supply = <&vreg_l5a_0p8>;
 	vdd-1.8-xo-supply = <&vreg_l7a_1p8>;
 	vdd-1.3-rfa-supply = <&vreg_l17a_1p3>;
@@ -1353,13 +1401,6 @@
 	vdd-3.3-ch1-supply = <&vreg_l23a_3p3>;
 
 	qcom,snoc-host-cap-skip-quirk;
-
-	/*
-	 * 2.4 GHz only for now: the firmware cannot tune to any 5 GHz channel
-	 * (vdev start times out), so the 5 GHz half of every scan ran ~20 s
-	 * into a timeout, and Android dropped the 2.4 GHz results as stale.
-	 */
-	ieee80211-freq-limit = <2400000 2500000>;
 };
 
 &gmu {
@@ -1453,6 +1494,11 @@
 	vdds-supply = <&vdda_mipi_dsi1_pll>;
 };
 
+&venus {
+	firmware-name = "venus.mdt";
+	status = "okay";
+};
+
 /*
  * Dual-tone rear flash on PMI8998 flash channels 1 and 2 (HTC's flash0/1
  * and torch0/1). The torch current is kept well below downstream's 500 mA
@@ -1465,9 +1511,10 @@
 		function = LED_FUNCTION_FLASH;
 		color = <LED_COLOR_ID_WHITE>;
 		led-sources = <1>, <2>;
-		led-max-microamp = <100000>;
+		led-max-microamp = <200000>;
 		flash-max-microamp = <500000>;
 		flash-max-timeout-us = <500000>;
+		linux,default-trigger = "cam-rear-flash";
 	};
 };
 
@@ -2055,6 +2102,13 @@
 		output-high;
 		power-source = <0>;
 	};
+
+	nxp_wakeup_default: nxp-wakeup-default-state {
+		pins = "gpio8";
+		function = "normal";
+		output-low;
+		power-source = <1>;
+	};
 };
 
 &soc {
@@ -2080,13 +2134,14 @@
 		irq-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&tlmm 78 GPIO_ACTIVE_HIGH>;
 		pwr-gpios = <&pmi8998_gpios 5 GPIO_ACTIVE_HIGH>;
+		pwr1v8-gpios = <&pmi8998_gpios 2 GPIO_ACTIVE_HIGH>;
 		clocks = <&gcc GCC_QUPV3_WRAP1_S7_CLK>;
 		clock-names = "se";
 		pinctrl-names = "default",
 				"fpc1020_irq_active",
 				"goodix_reset_low",
 				"goodix_reset_high";
-		pinctrl-0 = <&fpc1020_fp3v3_enable>;
+		pinctrl-0 = <&fpc1020_fp3v3_enable &fpc1020_fp1v8_enable>;
 		pinctrl-1 = <&fpc1020_irq_active>;
 		pinctrl-2 = <&fpc1020_reset_reset>;
 		pinctrl-3 = <&fpc1020_reset_active>;
@@ -2142,6 +2197,45 @@
 			 <&apps_smmu 0x1040 0x8>,
 			 <&apps_smmu 0x1030 0x0>,
 			 <&apps_smmu 0x1050 0x0>;
-		status = "okay";
+		interconnects = <&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mem_noc SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "camnoc-sf";
+		status = "disabled";
+	};
+};
+
+/* Switch from mainline V4L2 camss/cci/icp to ported 4.9 Spectra 280 stack */
+&camss {
+	status = "disabled";
+};
+
+&cci {
+	status = "disabled";
+};
+
+/* Release TCA6418 & TLMM camera power/mux GPIOs for Spectra cam-sensor-driver */
+&vreg_cam_1v1 { status = "disabled"; };
+&vreg_cam0_a1v8 { status = "disabled"; };
+&vreg_cam0_vdig { status = "disabled"; };
+&vreg_cam0_vana { status = "disabled"; };
+&vreg_cam0_vaf { status = "disabled"; };
+&vreg_cam_drv { status = "disabled"; };
+&vreg_cam1_a1v8 { status = "disabled"; };
+&vreg_cam1_vdig { status = "disabled"; };
+&vreg_cam1_vana { status = "disabled"; };
+&vreg_cam1_vaf { status = "disabled"; };
+&vreg_cam2_vdig { status = "disabled"; };
+&vreg_cam2_vana { status = "disabled"; };
+&vreg_cam3_vdig { status = "disabled"; };
+&vreg_cam3_vana { status = "disabled"; };
+&cam_csiphy1_mux { status = "disabled"; };
+
+#include "sdm845-camera-spectra.dtsi"
+#include "sdm845-htc-ime-camera-spectra.dtsi"
+
+/* Allow userspace / Android AlarmManager to persist hardware RTC time */
+&pm8998_lsid0 {
+	rtc@6000 {
+		allow-set-time;
 	};
 };
