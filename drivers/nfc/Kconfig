@@ -70,4 +70,10 @@ source "drivers/nfc/st-nci/Kconfig"
 source "drivers/nfc/nxp-nci/Kconfig"
 source "drivers/nfc/s3fwrn5/Kconfig"
 source "drivers/nfc/st95hf/Kconfig"
+
+config NFC_PN553_HTC
+	tristate "NXP PN553/PN544 NFC I2C driver (HTC U12+)"
+	depends on I2C
+	help
+	  NXP PN553/PN544 NFC I2C misc driver exposing /dev/pn544 for HTC U12+.
 endmenu
